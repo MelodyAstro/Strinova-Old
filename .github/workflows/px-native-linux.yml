@@ -256,6 +256,9 @@ jobs:
           cargo build --locked --release --config profile.release.package.stravia-core.opt-level=0 --config profile.release.package.stravia-core.codegen-units=16 -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
           cargo build --locked --release --config profile.release.package.stravia-core.opt-level=0 --config profile.release.package.stravia-core.codegen-units=16 -p stravia-devtools
           task build:test:development
+          cargo test --locked --release -p stravia-vendor-antigravity --test contract -- --include-ignored --test-threads=1
+          cargo test --locked --release -p stravia-vendor-codex --test websocket_contract -- --include-ignored --test-threads=1
+          STRAVIA_CODEX_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_codex.wasm" STRAVIA_ANTIGRAVITY_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm" STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --release -p stravia-vendor-claudecode --test contract -- --include-ignored --test-threads=1
           STRAVIA_BINARY="$PWD/target/release/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/release/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/release/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0
 
       - name: Verify Chromium WebUI E2E
