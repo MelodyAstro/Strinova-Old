@@ -62,6 +62,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       DB_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      DATABASE_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
       STRAVIA_TEST_POSTGRES_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
       STRAVIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
     steps:
@@ -198,6 +199,14 @@ jobs:
           --exclude stravia-vendor-manual-contract-fixture
           --exclude stravia-vendor-net-1-0-compat-fixture
           --exclude stravia-vendor-state-contract-fixture
+
+      - name: Verify isolated PostgreSQL and Redis integration tests
+        if: inputs.tools_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --profile dev -p stravia-core postgres -- --ignored --test-threads=1
+          cargo test --locked --profile dev -p stravia-core redis_ -- --ignored --test-threads=1
 
       - name: Verify platform plugin SDK and sandbox
         if: inputs.tools_only != true
