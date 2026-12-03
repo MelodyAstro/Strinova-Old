@@ -127,6 +127,7 @@ jobs:
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: px-native-linux-gnu-v1
+          key: ${{ hashFiles('.strinova-patch/patches/*.patch') }}
           cache-targets: 'true'
           cache-all-crates: 'true'
           cache-on-failure: 'true'
