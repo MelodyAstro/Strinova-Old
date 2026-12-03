@@ -186,8 +186,6 @@ jobs:
         if: inputs.tools_only != true
         run: >-
           cargo test --locked --profile e2e
-          --config profile.e2e.package.stravia-core.opt-level=0
-          --config profile.e2e.package.stravia-core.codegen-units=16
           --workspace --exclude stravia-desktop
           --exclude stravia-vendor-capability-contract-fixture
           --exclude stravia-vendor-lifecycle-contract-fixture
@@ -215,33 +213,33 @@ jobs:
           STRAVIA_CODEX_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_codex.wasm" STRAVIA_ANTIGRAVITY_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm" cargo test --locked --profile e2e -p stravia-vendor-claudecode --test contract credential_import -- --ignored
           STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --profile e2e -p stravia-vendor-claudecode --test contract official_identity_sync -- --ignored
           STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --profile e2e -p stravia-vendor-claudecode --test contract allowance_read_queries_reset_status_without_consuming
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib plugin::network::shape -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib plugin::network::shape -- --test-threads=1
 
       - name: Verify Core plugin lifecycle and compatibility regressions
         if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib custom_tool -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib request_models -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib policy::tests -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib platform_plugins -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib account_usage -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib account_usage_postgres -- --ignored --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib account_spend_limit -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib credential_import -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::official_steer_input_array_is_preserved -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::continuation_input_object_is_wrapped_as_a_responses_item_list -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::nested_steer_envelope_is_flattened_before_dispatch -- --test-threads=1
-          cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-core --lib proxy::dispatcher::inference_run::engine::completion::tests::canonical_gateway_ids_keep_provider_identity_for_encrypted_reasoning -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib custom_tool -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib request_models -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib policy::tests -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib platform_plugins -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib account_usage -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib account_usage_postgres -- --ignored --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib account_spend_limit -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib credential_import -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::official_steer_input_array_is_preserved -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::continuation_input_object_is_wrapped_as_a_responses_item_list -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib proxy::ingress::open_responses::websocket::tests::nested_steer_envelope_is_flattened_before_dispatch -- --test-threads=1
+          cargo test --locked --profile e2e -p stravia-core --lib proxy::dispatcher::inference_run::engine::completion::tests::canonical_gateway_ids_keep_provider_identity_for_encrypted_reasoning -- --test-threads=1
 
       - name: Verify authenticated platform plugin management
         if: inputs.tools_only != true
-        run: cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-server --no-default-features --lib platform_plugins -- --test-threads=1
+        run: cargo test --locked --profile e2e -p stravia-server --no-default-features --lib platform_plugins -- --test-threads=1
 
       - name: Verify authenticated account controls
         if: inputs.tools_only != true
-        run: cargo test --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-server --no-default-features --lib account_controls -- --test-threads=1
+        run: cargo test --locked --profile e2e -p stravia-server --no-default-features --lib account_controls -- --test-threads=1
 
       - name: Set up cached Python test dependencies
         if: inputs.tools_only != true
@@ -254,8 +252,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
-          cargo build --locked --profile e2e --config profile.e2e.package.stravia-core.opt-level=0 --config profile.e2e.package.stravia-core.codegen-units=16 -p stravia-devtools
+          cargo build --locked --profile e2e -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
+          cargo build --locked --profile e2e -p stravia-devtools
           task build:test:development
           cargo test --locked --profile e2e -p stravia-vendor-antigravity --test contract -- --include-ignored --test-threads=1
           cargo test --locked --profile e2e -p stravia-vendor-codex --test websocket_contract -- --include-ignored --test-threads=1
