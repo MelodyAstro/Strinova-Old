@@ -47,9 +47,10 @@ jobs:
   # Full matrix always runs on main/dev push, workflow_call (releases), and manual dispatch.
   changes:
     # Fork pushes run the native Linux pipeline.
-    if: github.event_name != 'push' || github.repository == 'Stravia-AI/StraviaPlatform'
+    if: >-
+      github.server_url != 'https://github.com' &&
+      (github.event_name != 'push' || github.repository == 'Stravia-AI/StraviaPlatform')
     name: Detect changed scopes
-    if: github.server_url != 'https://github.com'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
