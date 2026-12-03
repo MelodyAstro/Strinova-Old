@@ -125,15 +125,13 @@ jobs:
           cache: false
 
       - name: Restore shared Rust dependencies
-        env:
-          STRINOVA_PATCH_DIGEST: ${{ hashFiles('.strinova-patch/patches/*.patch') }}
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: px-native-linux-gnu-v1
           cache-targets: 'true'
           cache-all-crates: 'true'
-          cache-workspace-crates: 'true'
-          env-vars: STRINOVA_PATCH_DIGEST
+          # Public-fork caches must not contain private workspace binaries.
+          cache-workspace-crates: 'false'
           cache-on-failure: 'true'
           cache-bin: 'true'
           save-if: ${{ github.ref == 'refs/heads/sync/v0.7.10' }}
