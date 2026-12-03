@@ -1731,8 +1731,7 @@ async fn same_admission_checkpoint_scenario(storage: &DynStorage) -> anyhow::Res
 async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
     use crate::plugin::execution::AtomicConversationContext;
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let store = PluginStore::sqlite(pool.clone());
     let context = AtomicConversationContext {
         principal: "cursor-reopen".into(),
@@ -1929,15 +1928,69 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     let inherited = store
         .register_model_turn(&branch_context, "turn-1", &provider_a, Some(0))
         .await?;
-    assert_eq!((inherited.index, inherited.mixed_providers), (0, true));
+    assert_eq!(
+        (
+            inherited.index,
+            inherited.mixed_providers,
+            inherited.lineage_branched
+        ),
+        (0, true, false)
+    );
     let advanced = store
         .register_model_turn(&branch_context, "branch-turn", &provider_b, None)
         .await?;
-    assert_eq!((advanced.index, advanced.mixed_providers), (1, true));
+    assert_eq!(
+        (
+            advanced.index,
+            advanced.mixed_providers,
+            advanced.lineage_branched
+        ),
+        (1, true, false)
+    );
+    // Second fork from the same checkpoint must mark the new lineage as branched = true
+    // across Memory, mirrored SQLite, SQLite, and PostgreSQL.
+    let second_branch = uuid::Uuid::new_v4();
+    let second_branch_lease = uuid::Uuid::new_v4();
+    let second_branch_context = AtomicConversationContext {
+        principal: "cursor-test".into(),
+        admission_id: second_branch,
+        atomic_lease_id: second_branch_lease,
+    };
+    store
+        .fork_atomic_state(
+            "cursor-test",
+            &second_branch.to_string(),
+            Some("cursor-checkpoint"),
+            &second_branch_lease.to_string(),
+        )
+        .await?;
+    let branched_turn = store
+        .register_model_turn(
+            &second_branch_context,
+            "second-branch-turn",
+            &provider_a,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        (
+            branched_turn.index,
+            branched_turn.mixed_providers,
+            branched_turn.lineage_branched
+        ),
+        (1, true, true)
+    );
     let original = store
         .register_model_turn(&context, "turn-2", &provider_a, Some(1))
         .await?;
-    assert_eq!((original.index, original.mixed_providers), (1, true));
+    assert_eq!(
+        (
+            original.index,
+            original.mixed_providers,
+            original.lineage_branched
+        ),
+        (1, true, false)
+    );
     let fenced = AtomicConversationContext {
         atomic_lease_id: uuid::Uuid::new_v4(),
         ..context.clone()
@@ -1974,8 +2027,7 @@ async fn memory_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 #[tokio::test]
 async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool));
     model_turn_cursor_scenario(&storage).await?;
     same_epoch_reset_invalidates_absent_cell_fence(&storage).await?;
@@ -1987,21 +2039,10 @@ async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("atomic_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "atomic_test", 4).await?;
+    let pool = isolated.pool.clone();
     let result: anyhow::Result<()> = async {
-        crate::migrations::migrate_postgres(&pool, None).await?;
         let storage: DynStorage =
             Arc::new(crate::storage::PostgresStorage::from_pool(pool.clone()));
         model_turn_cursor_scenario(&storage).await?;
@@ -2115,17 +2156,14 @@ async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> 
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    isolated.close().await?;
     result
 }
 
 #[tokio::test]
 async fn sqlite_existing_fence_does_not_wait_for_writer() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "fence-vendor").await?;
     let provider = storage
@@ -2155,8 +2193,7 @@ async fn sqlite_existing_fence_does_not_wait_for_writer() -> anyhow::Result<()> 
 async fn sqlite_committed_install_and_uninstall_survive_journal_cleanup_failure()
 -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "cleanup-vendor").await?;
     let provider = storage
@@ -2227,8 +2264,7 @@ async fn sqlite_committed_install_and_uninstall_survive_journal_cleanup_failure(
 #[tokio::test]
 async fn sqlite_atomic_state_survives_reopen() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "test-vendor").await?;
     let provider = storage

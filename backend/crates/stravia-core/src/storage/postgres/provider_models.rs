@@ -76,21 +76,55 @@ impl ProviderModelStore for PostgresStorage {
 
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
         let mut conn = self.pool.acquire().await?;
-        let rows = sqlx::query_as::<_, (String, String, String, Option<String>, String, i64)>(
-            r#"SELECT provider_id, source_kind, presence, lifecycle_status, selection_policy, COUNT(*)
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+            ),
+        >(
+            r#"SELECT provider_id,
+                      source_kind,
+                      presence,
+                      lifecycle_status,
+                      selection_policy,
+                      CASE WHEN jsonb_typeof(metadata_json->'modalities'->'output') = 'array'
+                           THEN (metadata_json->'modalities'->'output')::text
+                      END AS output_modalities,
+                      CASE WHEN jsonb_typeof(metadata_json->'capabilities') = 'array'
+                           THEN (metadata_json->'capabilities')::text
+                      END AS capabilities,
+                      COUNT(*)
                FROM provider_models
-               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy"#,
+               GROUP BY provider_id, source_kind, presence, lifecycle_status, selection_policy, output_modalities, capabilities"#,
         )
         .fetch_all(&mut *conn)
         .await?;
         count_provider_models(rows.into_iter().map(
-            |(provider_id, source_kind, presence, lifecycle_status, selection_policy, count)| {
+            |(
+                provider_id,
+                source_kind,
+                presence,
+                lifecycle_status,
+                selection_policy,
+                output_modalities,
+                capabilities,
+                count,
+            )| {
                 ProviderModelStateGroup {
                     provider_id,
                     source_kind,
                     presence,
                     lifecycle_status,
                     selection_policy,
+                    output_modalities,
+                    capabilities,
                     count,
                 }
             },
@@ -750,7 +784,7 @@ async fn apply_discovered_metadata_update(
            WHERE provider_id = $15 AND model_id = $16 AND source_kind = 'discovered' AND revision = $17"#,
     )
     .bind(update.presence.as_str())
-    .bind(&metadata.status)
+    .bind(metadata.lifecycle_status())
     .bind(&metadata.name)
     .bind(&metadata.family)
     .bind(metadata.open_weights)
@@ -803,7 +837,7 @@ async fn insert_record(
     )
     .bind(&input.metadata_source_provider_id)
     .bind(input.presence.as_str())
-    .bind(&input.metadata.status)
+    .bind(input.metadata.lifecycle_status())
     .bind(input.selection_policy.as_str())
     .bind(&input.metadata.name)
     .bind(&input.metadata.family)
@@ -841,7 +875,7 @@ async fn update_record_metadata(
                cost_cache_write = $9, metadata_json = $10::jsonb, snapshot_state = $11::jsonb, revision = revision + 1, updated_at = NOW()
            WHERE provider_id = $12 AND model_id = $13 AND revision = $14"#,
     )
-    .bind(&metadata.status)
+    .bind(metadata.lifecycle_status())
     .bind(&metadata.name)
     .bind(&metadata.family)
     .bind(metadata.open_weights)
@@ -949,7 +983,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use sqlx::PgPool;
-    use sqlx::postgres::PgPoolOptions;
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
 
     #[tokio::test]
@@ -1123,63 +1156,60 @@ mod tests {
     use crate::provider_models::{ModelCost, SourceStamp};
     use crate::thinking::{ThinkingLevelMapping, ThinkingMappingSource};
 
-    async fn postgres_storage() -> Option<(PgPool, PgPool, String, PostgresStorage)> {
+    async fn postgres_storage() -> Option<(
+        crate::test_support::IsolatedPostgresSchema,
+        PgPool,
+        String,
+        PostgresStorage,
+    )> {
         postgres_storage_before_cutover(false).await
     }
 
     async fn postgres_storage_before_cutover(
         before_cutover: bool,
-    ) -> Option<(PgPool, PgPool, String, PostgresStorage)> {
+    ) -> Option<(
+        crate::test_support::IsolatedPostgresSchema,
+        PgPool,
+        String,
+        PostgresStorage,
+    )> {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("skip PostgreSQL restore verification: DB_URL is not set");
             return None;
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
+        let isolated = if before_cutover {
+            crate::test_support::IsolatedPostgresSchema::connect_through(
+                &url,
+                "stravia_restore_test",
+                5,
+                4,
+            )
             .await
-            .expect("PostgreSQL admin pool");
-        let schema = format!("stravia_restore_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated PostgreSQL schema");
-        let options: sqlx::postgres::PgConnectOptions =
-            url.parse().expect("PostgreSQL connection options");
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .expect("isolated PostgreSQL pool");
-        if before_cutover {
-            for migration in [
-                include_str!("../../../migrations/postgres/0001_baseline.sql"),
-                include_str!("../../../migrations/postgres/0002_data_contracts.sql"),
-                include_str!("../../../migrations/postgres/0003_estimated_input_tokens.sql"),
-                include_str!("../../../migrations/postgres/0004_observation_recovery_indexes.sql"),
-                include_str!("../../../migrations/postgres/0005_credential_custom_rules.sql"),
-            ] {
-                sqlx::raw_sql(migration)
-                    .execute(&pool)
-                    .await
-                    .expect("pre-cutover schema");
-            }
+            .expect("pre-cutover isolated PostgreSQL schema")
         } else {
-            crate::migrations::migrate_postgres(&pool, None)
-                .await
-                .expect("PostgreSQL migrations");
-        }
+            crate::test_support::IsolatedPostgresSchema::connect_latest(
+                &url,
+                "stravia_restore_test",
+                4,
+            )
+            .await
+            .expect("isolated PostgreSQL schema")
+        };
+        let pool = isolated.pool.clone();
+        let schema = isolated.schema().to_owned();
         let storage = PostgresStorage::from_pool(pool.clone());
-        Some((admin, pool, schema, storage))
+        Some((isolated, pool, schema, storage))
     }
 
-    async fn cleanup(admin: PgPool, pool: PgPool, schema: &str) {
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
+    async fn cleanup(
+        isolated: crate::test_support::IsolatedPostgresSchema,
+        _pool: PgPool,
+        _schema: &str,
+    ) {
+        isolated
+            .close()
             .await
             .expect("drop isolated PostgreSQL schema");
-        admin.close().await;
     }
 
     async fn seed_provider_and_model(storage: &PostgresStorage, pool: &PgPool) {
@@ -1753,6 +1783,106 @@ mod tests {
                 value: "low".into()
             }
         );
+
+        cleanup(admin, pool, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn count_by_provider_aggregates_availability_and_route_purposes() {
+        use crate::db::models::RoutePurpose;
+        use crate::provider_models::ModelModalities;
+
+        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
+            return;
+        };
+        for provider_id in ["text-only", "search-only", "disabled-only"] {
+            sqlx::query(
+                "INSERT INTO providers (id, name, protocol, base_url, api_key)
+                 VALUES ($1, $1, 'openai', 'https://example.com', 'key')",
+            )
+            .bind(provider_id)
+            .execute(&pool)
+            .await
+            .expect("insert provider");
+        }
+        let record = |provider_id: &str,
+                      model_id: &str,
+                      selection_policy: ProviderModelSelectionPolicy,
+                      output: Option<Vec<&str>>,
+                      capabilities: Option<Vec<&str>>| {
+            let mut metadata = ProviderModelMetadata::bare(model_id);
+            metadata.modalities = output.map(|values| ModelModalities {
+                input: vec!["text".into()],
+                output: values.into_iter().map(str::to_owned).collect(),
+            });
+            if let Some(values) = capabilities {
+                metadata
+                    .extensions
+                    .insert("capabilities".into(), serde_json::json!(values));
+            }
+            NewProviderModelRecord {
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+                source_kind: ProviderModelSourceKind::Discovered,
+                snapshot_state: SnapshotState::Unregistered,
+                source_metadata: None,
+                metadata_source_provider_id: None,
+                presence: ProviderModelPresence::Present,
+                selection_policy,
+                metadata,
+            }
+        };
+        for item in [
+            record(
+                "text-only",
+                "chat",
+                ProviderModelSelectionPolicy::Auto,
+                Some(vec!["text"]),
+                Some(vec!["infer"]),
+            ),
+            record(
+                "text-only",
+                "disabled-img",
+                ProviderModelSelectionPolicy::ForceDisabled,
+                Some(vec!["image"]),
+                None,
+            ),
+            record(
+                "search-only",
+                "searcher",
+                ProviderModelSelectionPolicy::Auto,
+                Some(vec!["text"]),
+                Some(vec!["search"]),
+            ),
+            record(
+                "disabled-only",
+                "off",
+                ProviderModelSelectionPolicy::ForceDisabled,
+                Some(vec!["text", "image"]),
+                None,
+            ),
+        ] {
+            let mutation = storage.create(item, None).await.expect("create model");
+            assert!(matches!(mutation, ProviderModelMutation::Applied(_)));
+        }
+
+        let counts = storage
+            .count_by_provider()
+            .await
+            .expect("count_by_provider");
+        assert_eq!(counts["text-only"].total, 2);
+        assert_eq!(counts["text-only"].available, 1);
+        assert_eq!(
+            counts["text-only"].route_purposes(true),
+            vec![RoutePurpose::Inference]
+        );
+        assert_eq!(counts["search-only"].route_purposes(false), vec![]);
+        assert_eq!(
+            counts["search-only"].route_purposes(true),
+            vec![RoutePurpose::WebSearch]
+        );
+        assert_eq!(counts["disabled-only"].available, 0);
+        assert_eq!(counts["disabled-only"].route_purposes(true), vec![]);
 
         cleanup(admin, pool, &schema).await;
     }

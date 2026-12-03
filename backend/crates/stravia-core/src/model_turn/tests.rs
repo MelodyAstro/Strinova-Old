@@ -577,7 +577,7 @@ async fn gateway_with_captured_protocol(
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Provider");
@@ -610,6 +610,7 @@ async fn gateway_with_captured_protocol(
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level,
@@ -634,6 +635,7 @@ async fn gateway_with_captured_protocol(
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 }],
                 default_thinking_level: None,
@@ -652,6 +654,7 @@ async fn gateway_with_captured_protocol(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids,
             spend_limit: None,
         })
@@ -826,7 +829,7 @@ async fn first_token_timeout_fixture(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .unwrap();
@@ -845,6 +848,7 @@ async fn first_token_timeout_fixture(
                 first_token_timeout_ms: Some(timeout_ms),
                 target_retry_budget: Some(0),
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -861,6 +865,7 @@ async fn first_token_timeout_fixture(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1178,7 +1183,7 @@ async fn run_anthropic_reasoning_rejection(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .unwrap();
@@ -1197,6 +1202,7 @@ async fn run_anthropic_reasoning_rejection(
                 first_token_timeout_ms: Some(first_token_timeout_ms),
                 target_retry_budget: Some(target_retry_budget),
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -1213,6 +1219,7 @@ async fn run_anthropic_reasoning_rejection(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1312,7 +1319,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Provider");
@@ -1331,6 +1338,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -1347,6 +1355,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1727,6 +1736,7 @@ mod rpm_admission {
             first_token_timeout_ms: Some(60_000),
             target_retry_budget: Some(0),
             target_cooldown_ms: Some(0),
+            config_mode: None,
             thinking_level_map: Vec::new(),
         }
     }
@@ -1785,6 +1795,7 @@ mod rpm_admission {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: route_ids,
                 spend_limit: None,
             })
@@ -2752,7 +2763,7 @@ async fn execute_tools_without_model_capability_declarations() {
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Provider");
@@ -2771,6 +2782,7 @@ async fn execute_tools_without_model_capability_declarations() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -2787,6 +2799,7 @@ async fn execute_tools_without_model_capability_declarations() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -2977,6 +2990,7 @@ fn thinking_target(provider_id: &str, levels: &[ThinkingLevel], priority: i32) -
         first_token_timeout_ms: None,
         target_retry_budget: Some(0),
         target_cooldown_ms: None,
+        config_mode: None,
         thinking_level_map: restricted_thinking_map(levels),
     }
 }
@@ -3012,7 +3026,7 @@ async fn add_captured_thinking_provider(gateway: &Gateway, base_url: String) -> 
                 value: "test-provider-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("second Provider");
@@ -3531,6 +3545,7 @@ async fn route_default_thinking_level_is_dropped_when_no_level_is_supported() {
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    config_mode: None,
                     thinking_level_map: hidden_map,
                 }]),
                 ..Default::default()
@@ -3611,6 +3626,7 @@ async fn execute_capability_grant_preserves_internal_binding_after_rename_and_co
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,

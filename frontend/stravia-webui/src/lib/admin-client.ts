@@ -4,7 +4,7 @@ import { apiBase, authenticatedFetch, decodeAdmin, isTauri } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
-import type { UpdateStatus } from '#lib/product-update.js'
+import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
 import type {
   ApiKey,
   ApiKeySpend,
@@ -77,6 +77,8 @@ import type {
   ProviderStats,
   StatsOverview,
   StatsSeries,
+  TargetGroupThinkingRegenerateInput,
+  TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
   TestResult,
   UpdateApiKey,
@@ -92,9 +94,8 @@ import type {
   WebAccessSettings,
   WebProvider,
   WebProviderKindDescriptor,
-  WebSearchConfigView,
+  WebSearchConfig,
   UpdateWebSearchConfig,
-  EligibleSearchModel,
   ExternalSearchRoute,
   MediaUnderstandingConfigView,
   MediaUnderstandingKind,
@@ -130,11 +131,41 @@ export interface ArtifactS3Settings {
   credentials_expires_at: number | null
 }
 
-export interface ProxySettings {
+export interface OutboundProxyEntry {
+  id: string
+  name: string
   url: string
-  bypass: string
-  force_http1: boolean
 }
+
+export interface ProxySettings {
+  proxies: OutboundProxyEntry[]
+}
+
+export interface SystemProxySummary {
+  source: 'os' | 'env'
+  detected_url: string | null
+}
+
+export interface ProxyIpProbeGroup {
+  ip: string
+  country_code: string | null
+  services: string[]
+}
+
+export interface ProxyIpProbeResult {
+  groups: ProxyIpProbeGroup[]
+  failed_services: string[]
+  total_services: number
+  probed_at: string
+}
+
+export interface ProxyIpProbeRequest {
+  proxy_mode?: string
+  url?: string
+}
+
+export const PROXY_MODE_NONE = 'none'
+export const PROXY_MODE_SYSTEM = 'system'
 
 export interface ArtifactSettings {
   client_base_url: string
@@ -348,28 +379,34 @@ export const admin = {
     previewConfiguration: (input: ProviderConfigurationPreviewInput) =>
       request<ProviderConfigurationPreview>('POST', '/providers/configuration-preview', input),
     copy: (id: string, options: Record<string, unknown> = {}) =>
-      request<Provider>('POST', `/providers/${id}/copy`, options),
-    update: (id: string, input: UpdateProvider) => request<Provider>('PUT', `/providers/${id}`, input),
-    delete: (id: string) => request<void>('DELETE', `/providers/${id}`),
+      request<Provider>('POST', `/providers/${encodeURIComponent(id)}/copy`, options),
+    update: (id: string, input: UpdateProvider) =>
+      request<Provider>('PUT', `/providers/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/providers/${encodeURIComponent(id)}`),
     test: (id: string, input: ProviderConnectionCheckInput = {}) =>
-      request<ProviderConnectionCheckResult>('POST', `/providers/${id}/test`, input),
-    testModels: (id: string) => request<string[]>('GET', `/providers/${id}/test-models`),
+      request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
+    testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
     capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
-    costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${id}/cost-plans`),
+    costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>
-      request<ProviderCostPlan>('POST', `/providers/${id}/cost-plans`, input),
-    models: (id: string) => request<ProviderModelList>('GET', `/providers/${id}/models`),
-    syncModels: (id: string) => request<ProviderModelSyncSummary>('POST', `/providers/${id}/models/sync`),
-    syncState: (id: string) => request<ProviderModelSyncState>('GET', `/providers/${id}/models/sync-state`),
+      request<ProviderCostPlan>('POST', `/providers/${encodeURIComponent(id)}/cost-plans`, input),
+    models: (id: string) => request<ProviderModelList>('GET', `/providers/${encodeURIComponent(id)}/models`),
+    syncModels: (id: string) =>
+      request<ProviderModelSyncSummary>('POST', `/providers/${encodeURIComponent(id)}/models/sync`),
+    syncState: (id: string) =>
+      request<ProviderModelSyncState>('GET', `/providers/${encodeURIComponent(id)}/models/sync-state`),
     updateSyncState: (id: string, input: UpdateProviderModelSyncState) =>
-      request<ProviderModelSyncState>('PUT', `/providers/${id}/models/sync-state`, input),
+      request<ProviderModelSyncState>('PUT', `/providers/${encodeURIComponent(id)}/models/sync-state`, input),
     prepareModel: (id: string, modelId: string, templateId?: string) =>
-      request<PreparedProviderModel>('POST', `/providers/${id}/model/prepare`, {
+      request<PreparedProviderModel>('POST', `/providers/${encodeURIComponent(id)}/model/prepare`, {
         model_id: modelId,
         template_id: templateId,
       }),
     model: (id: string, modelId: string) =>
-      request<ProviderModelDetail>('GET', `/providers/${id}/model?model=${encodeURIComponent(modelId)}`),
+      request<ProviderModelDetail>(
+        'GET',
+        `/providers/${encodeURIComponent(id)}/model?model=${encodeURIComponent(modelId)}`,
+      ),
     createManualModel: (id: string, modelId: string, metadataJson: string, templateId?: string) =>
       request<ProviderModelDetail>(
         'POST',
@@ -418,10 +455,9 @@ export const admin = {
   },
   webSearch: {
     config: {
-      get: () => request<WebSearchConfigView>('GET', '/web-search/config'),
-      update: (input: UpdateWebSearchConfig) => request<WebSearchConfigView>('PUT', '/web-search/config', input),
+      get: () => request<WebSearchConfig>('GET', '/web-search/config'),
+      update: (input: UpdateWebSearchConfig) => request<WebSearchConfig>('PUT', '/web-search/config', input),
     },
-    eligibleModels: () => request<EligibleSearchModel[]>('GET', '/web-search/eligible-models'),
     externalRoutes: () => request<ExternalSearchRoute[]>('GET', '/web-search/external-routes'),
   },
   mediaUnderstanding: {
@@ -442,14 +478,14 @@ export const admin = {
       vendorId: string,
       channel: string,
       configuration: OAuthCandidateConfiguration,
-      useProxy: boolean,
+      proxyMode: string,
       callbackMode: OAuthCallbackMode,
       locale: Locale,
     ) =>
       request<OAuthSessionInitData>('POST', '/oauth/sessions/init', {
         vendor_id: vendorId,
         channel,
-        use_proxy: useProxy,
+        proxy_mode: proxyMode,
         callback_mode: callbackMode,
         locale,
         ...configuration,
@@ -458,22 +494,25 @@ export const admin = {
       vendorId: string,
       channel: string,
       configuration: OAuthCandidateConfiguration,
-      useProxy: boolean,
+      proxyMode: string,
       refreshToken: string,
     ) =>
       request<OAuthSessionReadyData>('POST', '/oauth/sessions/refresh-token', {
         vendor_id: vendorId,
         channel,
-        use_proxy: useProxy,
+        proxy_mode: proxyMode,
         ...configuration,
         refresh_token: refreshToken,
       }),
-    status: (sessionId: string) => request<OAuthSessionStatusData>('GET', `/oauth/sessions/${sessionId}/status`),
-    cancel: (sessionId: string) => request<void>('POST', `/oauth/sessions/${sessionId}/cancel`),
-    updateProxy: (sessionId: string, useProxy: boolean) =>
-      request<OAuthSessionStatusData>('PUT', `/oauth/sessions/${sessionId}/proxy`, { use_proxy: useProxy }),
+    status: (sessionId: string) =>
+      request<OAuthSessionStatusData>('GET', `/oauth/sessions/${encodeURIComponent(sessionId)}/status`),
+    cancel: (sessionId: string) => request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/cancel`),
+    updateProxy: (sessionId: string, proxyMode: string) =>
+      request<OAuthSessionStatusData>('PUT', `/oauth/sessions/${encodeURIComponent(sessionId)}/proxy`, {
+        proxy_mode: proxyMode,
+      }),
     complete: (sessionId: string, type: 'callback_url' | 'manual', value: string) =>
-      request<void>('POST', `/oauth/sessions/${sessionId}/complete`, { input: { type, value } }),
+      request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/complete`, { input: { type, value } }),
   },
   models: {
     list: () => request<Route[]>('GET', '/models'),
@@ -490,6 +529,10 @@ export const admin = {
       }),
     regenerateThinkingMap: (routeId: string, targetId: string) =>
       request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/regenerate`),
+    resetGroupThinkingMapping: (routeId: string, input: TargetGroupThinkingResetInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/reset`, input),
+    regenerateGroupThinkingMap: (routeId: string, input: TargetGroupThinkingRegenerateInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/regenerate`, input),
     targetStatuses: (routeId: string) =>
       request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
   },
@@ -579,7 +622,7 @@ export const admin = {
     get: (providerId: string) =>
       request<ProviderAllowanceSnapshot>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
     refresh: (providerId: string) =>
-      request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${providerId}/refresh`),
+      request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${encodeURIComponent(providerId)}/refresh`),
     reset: (providerId: string, input: ProviderAllowanceResetRequest) =>
       request<ProviderAllowanceResetResult>(
         'POST',
@@ -595,10 +638,15 @@ export const admin = {
   settings: {
     proxy: async (): Promise<ProxySettings> => {
       const value = await request<string | null>('GET', '/settings/outbound_proxy')
-      return value === null ? { url: '', bypass: '', force_http1: false } : (JSON.parse(value) as ProxySettings)
+      if (value === null) return { proxies: [] }
+      const parsed = JSON.parse(value) as Partial<ProxySettings>
+      return { proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [] }
     },
     saveProxy: (settings: ProxySettings) =>
       request<void>('PUT', '/settings/outbound_proxy', { value: JSON.stringify(settings) }),
+    systemProxy: () => request<SystemProxySummary>('GET', '/settings/outbound-proxy/system'),
+    probeProxy: (input: ProxyIpProbeRequest) =>
+      request<ProxyIpProbeResult>('POST', '/settings/outbound-proxy/probe', input),
     artifacts: async (): Promise<ArtifactSettings> => {
       const value = await request<string | null>('GET', '/settings/artifact_settings')
       return value === null
@@ -619,7 +667,13 @@ export const admin = {
   },
   updates: {
     get: () => request<UpdateStatus>('GET', '/updates'),
+    notes: (version?: string) =>
+      request<UpdateReleaseNotes>(
+        'GET',
+        version ? `/updates/notes?version=${encodeURIComponent(version)}` : '/updates/notes',
+      ),
     check: (mode: 'automatic' | 'manual') => request<UpdateStatus>('POST', '/updates/check', { mode }),
+    setChannel: (channel: UpdateChannel) => request<UpdateStatus>('PUT', '/updates/channel', { channel }),
     skip: (version: string | null) => request<UpdateStatus>('PUT', '/updates/skipped-version', { version }),
   },
   platformLlm: {
@@ -637,6 +691,21 @@ export function capabilitiesQueryOptions() {
   return { queryKey: capabilitiesQueryKey, queryFn: admin.capabilities.get, staleTime: 60_000, retry: false }
 }
 
+export function productUpdateNotesQueryOptions(
+  channel: UpdateChannel,
+  targetVersion: string | undefined,
+  enabled: boolean,
+) {
+  const normalizedVersion = targetVersion?.trim() || undefined
+  return {
+    queryKey: ['product-update-notes', channel, normalizedVersion] as const,
+    queryFn: () => admin.updates.notes(normalizedVersion),
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: false,
+  }
+}
+
 export const platformLlmQueryKey = ['platform-llm-config'] as const
 
 export function platformLlmQueryOptions() {
@@ -649,7 +718,6 @@ export function invalidateRouteCatalogs(client: QueryClient) {
     client.invalidateQueries({ queryKey: ['models'] }),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
     client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
-    client.invalidateQueries({ queryKey: ['web-search-eligible-models'] }),
     client.invalidateQueries({ queryKey: platformLlmQueryKey }),
   ])
 }

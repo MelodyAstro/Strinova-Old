@@ -783,10 +783,9 @@ async fn shared_text_normalization_scrubs_parameter_keys_and_keeps_sql_errors() 
         .set("log_retention_days", "invalid")
         .await
         .unwrap();
-    let error = ingest::normalize_shared_request(&gateway, &owner, &mut input, &cancellation)
+    ingest::normalize_shared_request(&gateway, &owner, &mut input, &cancellation)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("Invalid retention"));
+        .unwrap();
     gateway
         .storage
         .settings()
@@ -886,7 +885,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             },
             credential: crate::db::models::ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .unwrap();
@@ -908,6 +907,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -924,6 +924,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
@@ -1179,7 +1180,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
             },
             credential: crate::db::models::ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .unwrap();
@@ -1198,6 +1199,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -1216,6 +1218,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
                 mcp_access_enabled: true,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: vec![route.id.clone().into()],
                 spend_limit: None,
             })

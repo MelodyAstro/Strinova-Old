@@ -9,7 +9,7 @@ const SQLITE_NEXT_EXPIRED: &str = "SELECT id FROM interaction_observations WHERE
 const SQLITE_EXPIRED_CONTENT_IDS: &str = "SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)";
 /// 删除交互 `?1` 时改写的表，以及选出被删行的谓词；新增被删表时与删除语句一起更新。
 /// observation_blocks 不在删除语句里：它随 observation_events 的外键级联删除。
-const SQLITE_PURGED_ROWS: [(&str, &str); 13] = [
+const SQLITE_PURGED_ROWS: [(&str, &str); 14] = [
     ("history_search_segments", "interaction_id=?1"),
     ("history_search_progress", "interaction_id=?1"),
     (
@@ -27,6 +27,7 @@ const SQLITE_PURGED_ROWS: [(&str, &str); 13] = [
     ("observation_events", "interaction_id=?1"),
     ("credential_mapping_reuses", "interaction_id=?1"),
     ("observation_pending_tools", "interaction_id=?1"),
+    ("observation_delivered_markers", "interaction_id=?1"),
     ("observation_tail_sources", "interaction_id=?1"),
     ("target_attempt_observations", "interaction_id=?1"),
     ("model_turn_observations", "interaction_id=?1"),
@@ -41,6 +42,55 @@ pub(super) struct RetentionBatch {
     pub(super) removed_interactions: Vec<String>,
     pub(super) removed_rejections: u64,
     pub(super) has_more: bool,
+}
+
+pub(super) enum ReadAheadPlan {
+    /// 内存 SQLite 没有磁盘冷页，无需执行写租约外预读。
+    InMemory,
+    /// 文件库按当前 schema 缓存的索引预读语句，避免每条到期交互重复查 PRAGMA。
+    Queries(Vec<String>),
+}
+
+async fn build_sqlite_read_ahead_plan(
+    conn: &mut sqlx::SqliteConnection<'_>,
+) -> anyhow::Result<ReadAheadPlan> {
+    let databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+        .fetch_all(&mut *conn)
+        .await?;
+    if databases
+        .iter()
+        .find(|(_, name, _)| name == "main")
+        .is_some_and(|(_, _, file)| file.is_empty())
+    {
+        return Ok(ReadAheadPlan::InMemory);
+    }
+    let mut queries = Vec::new();
+    for (table, rows) in SQLITE_PURGED_ROWS {
+        // 部分索引要把谓词写进查询才能 INDEXED BY；实测预读它们对写事务耗时没有可见收益。
+        let columns: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT il.name, ii.name FROM pragma_index_list(?1) il JOIN pragma_index_info(il.name) ii WHERE il.partial=0 ORDER BY il.seq, ii.seqno",
+        )
+        .bind(table)
+        .fetch_all(&mut *conn)
+        .await?;
+        for index in columns.chunk_by(|left, right| left.0 == right.0) {
+            // 表达式索引的键没有列名，无法按键回查。
+            let Some(keys) = index
+                .iter()
+                .map(|(_, column)| column.as_deref().map(quote_identifier))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let keys = keys.join(",");
+            // 按被删行的键回查该索引，读入写事务删除这些索引项时要改的页。
+            queries.push(format!(
+                "SELECT COUNT(*) FROM {table} INDEXED BY {} WHERE ({keys}) IN (SELECT {keys} FROM {table} WHERE {rows})",
+                quote_identifier(&index[0].0),
+            ));
+        }
+    }
+    Ok(ReadAheadPlan::Queries(queries))
 }
 
 impl ObservationStore {
@@ -91,6 +141,7 @@ impl ObservationStore {
                         "DELETE FROM observation_events WHERE interaction_id=?",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=?",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=?",
+                        "DELETE FROM observation_delivered_markers WHERE interaction_id=?",
                         "DELETE FROM observation_tail_sources WHERE interaction_id=?",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=?",
                         "DELETE FROM model_turn_observations WHERE interaction_id=?",
@@ -139,6 +190,7 @@ impl ObservationStore {
                         "DELETE FROM observation_events WHERE interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=$1",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=$1",
+                        "DELETE FROM observation_delivered_markers WHERE interaction_id=$1",
                         "DELETE FROM observation_tail_sources WHERE interaction_id=$1",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE interaction_id=$1",
@@ -170,51 +222,42 @@ impl ObservationStore {
     /// 写租约。删除前在写租约外按同一谓词把这些页读一遍，写事务只剩热页上的修改。
     /// 只读，不改变删除语义：写事务重新选择候选，候选在此期间被续接或删除时只是白读。
     /// PostgreSQL 没有全库写租约，不预读。
-    pub(super) async fn read_ahead_expired(&self, cutoff: i64) -> anyhow::Result<()> {
+    pub(super) async fn read_ahead_expired(
+        &self,
+        cutoff: i64,
+        plan_cache: &tokio::sync::OnceCell<ReadAheadPlan>,
+    ) -> anyhow::Result<()> {
         let Self::Sqlite(pool, _) = self else {
+            return Ok(());
+        };
+        if matches!(plan_cache.get(), Some(ReadAheadPlan::InMemory)) {
+            return Ok(());
+        }
+        let mut conn = pool.acquire().await?;
+        let plan = plan_cache
+            .get_or_try_init(|| build_sqlite_read_ahead_plan(&mut conn))
+            .await?;
+        let ReadAheadPlan::Queries(queries) = plan else {
             return Ok(());
         };
         let Some(id) = sqlx::query_scalar::<_, String>(SQLITE_NEXT_EXPIRED)
             .bind(cutoff)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?
         else {
             return Ok(());
         };
         let content_ids: Vec<i64> = sqlx::query_scalar(SQLITE_EXPIRED_CONTENT_IDS)
             .bind(&id)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?;
-        crate::content_store::sqlite::read_ahead_unreferenced(pool, &content_ids).await?;
-        for (table, rows) in SQLITE_PURGED_ROWS {
-            // 部分索引要把谓词写进查询才能 INDEXED BY；实测预读它们对写事务耗时没有可见收益。
-            let columns: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT il.name, ii.name FROM pragma_index_list(?1) il JOIN pragma_index_info(il.name) ii WHERE il.partial=0 ORDER BY il.seq, ii.seqno",
-            )
-            .bind(table)
-            .fetch_all(pool)
-            .await?;
-            for index in columns.chunk_by(|left, right| left.0 == right.0) {
-                // 表达式索引的键没有列名，无法按键回查。
-                let Some(keys) = index
-                    .iter()
-                    .map(|(_, column)| column.as_deref().map(quote_identifier))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    continue;
-                };
-                let keys = keys.join(",");
-                // 按被删行的键回查该索引，读入写事务删除这些索引项时要改的页。
-                let sql = format!(
-                    "SELECT COUNT(*) FROM {table} INDEXED BY {} WHERE ({keys}) IN (SELECT {keys} FROM {table} WHERE {rows})",
-                    quote_identifier(&index[0].0),
-                );
-                // 表名与谓词是本文件常量，索引名与列名取自本库 schema 并按标识符转义。
-                sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .bind(&id)
-                    .fetch_one(pool)
-                    .await?;
-            }
+        crate::content_store::sqlite::read_ahead_unreferenced(&mut conn, &content_ids).await?;
+        for sql in queries {
+            // 表名与谓词是本文件常量，索引名与列名取自本库 schema 并按标识符转义。
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await?;
         }
         Ok(())
     }

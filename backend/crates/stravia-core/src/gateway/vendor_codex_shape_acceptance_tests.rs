@@ -10,7 +10,7 @@ use tungstenite_deflate::{
 
 const MODEL: &str = "gpt-6-astra";
 const ROUTE: &str = "codex-shape-acceptance";
-const UA: &str = "codex-tui/0.167.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.167.0)";
+const UA: &str = "codex-tui/0.172.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.172.0)";
 
 fn events() -> Vec<Value> {
     let item = json!({"type":"message","id":"msg_1","status":"completed","role":"assistant",
@@ -96,7 +96,7 @@ fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
 
 fn common_fields(fields: &[(String, String)]) {
     assert_eq!(field(fields, "host"), "chatgpt.com");
-    assert_eq!(field(fields, "version"), "0.167.0");
+    assert_eq!(field(fields, "version"), "0.172.0");
     assert_eq!(
         field(fields, "authorization"),
         "Bearer synthetic-old-access"
@@ -258,11 +258,13 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyh
             "authorization",
             "originator",
             "user-agent",
+            "accept-encoding",
             "host",
             "content-length"
         ]
     );
     assert_eq!(field(&fields, "accept"), "text/event-stream");
+    assert_eq!(field(&fields, "accept-encoding"), "zstd,gzip");
     assert_eq!(field(&fields, "content-type"), "application/json");
     assert_eq!(field(&fields, "content-encoding"), "zstd");
     let len: usize = field(&fields, "content-length").parse()?;
@@ -400,8 +402,13 @@ impl stravia_runtime_contract::hook::PlatformTool for BoundaryTool {
         &self,
         arguments: Value,
         _: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<Value, stravia_runtime_contract::hook::PlatformToolError> {
-        Ok(arguments)
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+            arguments,
+        ))
     }
 }
 
@@ -451,8 +458,7 @@ async fn legacy_boundary_continuation(
     };
     // These continuation cases restart the Gateway against persistent storage.
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, mut gateway) =
         gateway_for_storage(&dummy, &["openai-codex"], storage.clone()).await?;

@@ -7,6 +7,7 @@ use stravia_core::storage::MemoryStorage;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
+    stravia_core::test_support::enable_shared_test_cache();
     Gateway::from_storage(
         stravia_core::config::GatewayConfig {
             data_dir: data_dir.to_path_buf(),
@@ -23,26 +24,26 @@ async fn callback_success_copy_uses_only_the_supported_locale_allow_list() -> an
         (
             None,
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("en-US"),
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("zh-TW"),
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("zh-CN"),
             "zh-CN",
-            "OAuth 已完成",
-            "授权成功。请返回 Stravia 保存 Provider。",
+            "登录授权已完成",
+            "授权成功。请返回 Stravia 保存此供应商。",
         ),
     ] {
         let copy = CallbackLocale::from_requested(requested).copy();
@@ -229,7 +230,7 @@ fn auth_candidate(vendor_id: &str, channel: &str, base_url: &str) -> AuthSession
         protocol: None,
         options: Default::default(),
         credentials: Default::default(),
-        use_proxy: false,
+        proxy_mode: "none".into(),
     }
 }
 

@@ -14,7 +14,8 @@ use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
 use stravia_core::Gateway;
 use stravia_core::admin::{
-    BindRouteInput, CopyProviderOptions, ProviderConnectionCheckInput, UnbindRouteInput,
+    BindRouteInput, CopyProviderOptions, ProviderConnectionCheckInput,
+    TargetGroupThinkingRegenerateInput, TargetGroupThinkingResetInput, UnbindRouteInput,
 };
 use stravia_core::auth::{
     AuthCompletionInput, AuthSessionCandidate, AuthSessionStatusData, OAuthCallbackMode,
@@ -169,10 +170,6 @@ fn create_router_inner(
             get(get_web_search_config_handler).put(update_web_search_config_handler),
         )
         .route(
-            "/web-search/eligible-models",
-            get(list_eligible_web_search_models_handler),
-        )
-        .route(
             "/web-search/external-routes",
             get(list_external_search_routes_handler),
         )
@@ -271,6 +268,14 @@ fn create_router_inner(
         .route(
             "/models/{route_id}/targets/{target_id}/thinking-map/regenerate",
             post(regenerate_target_thinking_map_handler),
+        )
+        .route(
+            "/models/{route_id}/target-groups/thinking-map/reset",
+            post(reset_target_group_thinking_mapping_handler),
+        )
+        .route(
+            "/models/{route_id}/target-groups/thinking-map/regenerate",
+            post(regenerate_target_group_thinking_map_handler),
         )
         .route("/models/{route_id}", models_item.clone())
         // Deprecated: use /models instead
@@ -386,8 +391,12 @@ fn create_router_inner(
             put(replace_provider_allowance_guards),
         )
         .route("/updates", get(get_updates))
+        .route("/updates/notes", get(get_update_notes))
         .route("/updates/check", post(check_updates))
+        .route("/updates/channel", put(set_update_channel))
         .route("/updates/skipped-version", put(set_skipped_update_version))
+        .route("/settings/outbound-proxy/system", get(get_system_proxy))
+        .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
         .route("/settings/{key}", get(get_setting).put(set_setting))
         .route("/status", get(get_status))
         .layer(Extension(oauth_callbacks));

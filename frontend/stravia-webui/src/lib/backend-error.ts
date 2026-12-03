@@ -274,8 +274,6 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
-    case 'WEB_SEARCH_MODEL_INELIGIBLE':
-      return m.web_search_local_model_unavailable({}, options)
     case 'WEB_SEARCH_ROUTE_UNAVAILABLE':
       return m.web_search_external_route_unavailable({}, options)
     case 'route_purpose_mismatch':
@@ -304,6 +302,10 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
         },
         options,
       )
+    case 'TARGET_GROUP_CONFIG_CONFLICT':
+      return m.backend_error_target_group_config_conflict({}, options)
+    case 'TARGET_GROUP_NOT_FOUND':
+      return m.backend_error_target_group_not_found({}, options)
     case 'THINKING_CONTROL_UNREPRESENTABLE': {
       const levels = extractNamedStrings(payload.params, 'levels', 'level')
       const supported = extractStringArray(payload.params, 'supported_controls')

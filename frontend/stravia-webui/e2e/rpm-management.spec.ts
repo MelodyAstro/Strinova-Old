@@ -214,6 +214,7 @@ test('real management persists root and destination RPM limits and queue setting
       json: {
         data: {
           current_version: '0.0.0',
+          channel: 'release',
           check_status: 'up-to-date',
           last_success_at: null,
           last_failure: null,
@@ -324,7 +325,7 @@ test('real management persists root and destination RPM limits and queue setting
   const openQueue = async () => {
     await queue.getByRole('button', { name: 'Edit', exact: true }).click()
     const sheet = page.locator('[data-slot="sheet-content"]')
-    await expect(sheet.getByRole('heading', { name: 'Upstream RPM queue' })).toBeVisible()
+    await expect(sheet.getByRole('heading', { name: 'Rate-limit queueing (RPM)' })).toBeVisible()
     return sheet
   }
   const saveQueueSettings = async (sheet: Locator) => {
@@ -419,7 +420,7 @@ test('real management persists root and destination RPM limits and queue setting
   })
   await expect(page).toHaveURL(`${management.origin}${catalogUrl}`)
   await table.getByRole('button', { name: 'Modalities rpm-upstream', exact: true }).click()
-  await cellEditor.getByRole('button', { name: 'Supported output types', exact: true }).click()
+  await cellEditor.getByRole('combobox', { name: 'Supported output types', exact: true }).click()
   await page.getByRole('option', { name: 'Image', exact: true }).click()
   await page.keyboard.press('Escape')
   await cellEditor.getByRole('button', { name: 'Save', exact: true }).click()
@@ -438,7 +439,7 @@ test('real management persists root and destination RPM limits and queue setting
   expect((await readModel()).metadata.reasoning_efforts).toEqual(['low', 'high', 'future', 'custom-effort'])
   expect((await readModel()).metadata.cost).toEqual(initialMetadata.cost)
   await table.getByRole('button', { name: 'Availability when adding models rpm-upstream', exact: true }).click()
-  await cellEditor.getByRole('button', { name: 'Availability when adding models', exact: true }).click()
+  await cellEditor.getByRole('combobox', { name: 'Availability when adding models', exact: true }).click()
   await page.getByRole('option', { name: 'Always allow', exact: true }).click()
   await expect(cellEditor).toBeHidden()
   expect((await readModel()).selection_policy).toBe('force_enabled')
@@ -489,7 +490,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(queue).toContainText('16')
   await queue.getByRole('button', { name: '编辑', exact: true }).click()
   const zhQueueSheet = page.locator('[data-slot="sheet-content"]')
-  await expect(zhQueueSheet.getByRole('heading', { name: '上游 RPM 排队' })).toBeVisible()
+  await expect(zhQueueSheet.getByRole('heading', { name: '限速排队与等待（RPM）' })).toBeVisible()
   await zhQueueSheet.locator('#rpm-queue-capacity').fill('24')
   const [zhQueueResponse] = await Promise.all([
     page.waitForResponse(

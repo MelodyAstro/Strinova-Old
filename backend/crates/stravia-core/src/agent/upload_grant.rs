@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::artifact::{ArtifactError, ArtifactSettings};
+use stravia_runtime_contract::artifact::ArtifactError;
 
 pub(crate) const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
 const UPLOAD_KEY_PREFIX: &str = "stravia_upload_";
@@ -78,8 +78,10 @@ impl UploadGrantIssuer {
 
     pub(crate) fn with_clock(secret: &[u8], clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         Self {
-            encoding: EncodingKey::from_secret(secret),
-            decoding: DecodingKey::from_secret(secret),
+            encoding: EncodingKey::from_secret(secret)
+                .expect("upload grant signing key must be non-empty"),
+            decoding: DecodingKey::from_secret(secret)
+                .expect("upload grant signing key must be non-empty"),
             clock,
         }
     }
@@ -174,29 +176,17 @@ pub(crate) fn scrub_upload_grant_value(value: &mut serde_json::Value) {
     }
 }
 
-async fn settings(gateway: &crate::Gateway) -> Result<ArtifactSettings, ArtifactError> {
-    gateway
-        .storage
-        .settings()
-        .get("artifact_settings")
-        .await
-        .map_err(|error| ArtifactError::Storage(error.to_string()))?
-        .map(|value| {
-            serde_json::from_str(&value)
-                .map_err(|_| ArtifactError::Invalid("invalid Artifact settings".into()))
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
 pub(crate) async fn upload_prompt_enabled(gateway: &crate::Gateway) -> Result<bool, ArtifactError> {
-    Ok(settings(gateway).await?.upload_prompt_injection)
+    Ok(gateway
+        .load_artifact_settings()
+        .await?
+        .upload_prompt_injection)
 }
 
 pub(crate) async fn upload_instructions(
     gateway: &crate::Gateway,
 ) -> Result<Option<String>, ArtifactError> {
-    let settings = settings(gateway).await?;
+    let settings = gateway.load_artifact_settings().await?;
     if !settings.upload_prompt_injection {
         return Ok(None);
     }
@@ -211,8 +201,7 @@ pub(crate) async fn upload_instructions(
         .trim_end_matches('/')
         .replace('\'', "'\\''");
     Ok(Some(format!(
-        r#"When a client needs to submit a local file, explain or execute this client-side upload command. The temporary upload credential below grants only uploads for fifteen minutes and can upload multiple files. Never send a local path for Stravia to fetch. Use the returned `path` in a structured attachment or as the StraviaRead path to read its content.
-Requires curl and a POSIX shell. Set FILE to the local file and MIME to its actual media type.
+        r#"To submit a local file, run or show this client-side upload command (requires curl and a POSIX shell; max 100 MiB per file; never ask Stravia to fetch a local path). The temporary credential grants uploads only for 15 minutes across multiple files. Set `FILE` and its actual `MIME` type:
 ```sh
 FILE='/path/to/file'
 MIME='application/octet-stream'
@@ -220,6 +209,6 @@ BASE='{base}'
 AUTH='Bearer <stravia-upload-key>'
 curl --fail-with-body -sS "$BASE/v1/artifacts" -H "Authorization: $AUTH" -H "Content-Type: $MIME" --data-binary "@$FILE"
 ```
-The response includes the stable `path`. It is not a download credential; only the same Principal may resolve it. Upload at most 100 MiB per file."#
+Use the returned `path` only in structured attachments or `StraviaRead`/`StraviaGenerate` inputs (same Principal only; not a download credential). Never output `stravia://` URIs in user-facing responses."#
     )))
 }

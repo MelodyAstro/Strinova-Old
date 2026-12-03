@@ -28,13 +28,14 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
                 crate::db::models::TransparentInjection::MediaUnderstanding,
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
         .await
         .expect("API key");
     let hook = crate::mcp::read::ReadPlanningHook {
-        tool: crate::mcp::read::ReadTool::new(&gateway, &mut Vec::new()).expect("read tool"),
+        tool: crate::mcp::read::ReadTool::new(&gateway),
     };
     let session = SessionContext {
         tools_fixed: false,
@@ -44,6 +45,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         ingress: stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
         transport: TransportKind::Http,
         principal: stravia_runtime_contract::Principal::new(key.id),
+        transparent_injections: None,
         cancellation: stravia_runtime_contract::CancellationToken::new(),
         inherited_media_turns: Vec::new(),
         response_id: None,
@@ -66,15 +68,16 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         })
         .await
         .expect("read planning");
-    let (scope, description) = actions
+    let (scope, advertised) = actions
         .actions
         .iter()
         .find_map(|action| match action {
-            HookAction::ExposeRead { scope, description } => Some((scope, description)),
+            HookAction::ExposeRead { scope, advertised } => Some((*scope, *advertised)),
             _ => None,
         })
         .expect("injected reader");
     assert!(scope.history(), "merged scope must retain history");
+    let description = crate::mcp::read::render_description(advertised.unwrap_or(scope));
     assert!(description.contains("History Recall"), "{description}");
     drop(hook);
     close_test_gateway(gateway, data_dir).await;
@@ -101,6 +104,7 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -162,12 +166,13 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
         .await
         .expect("API key");
-    let read = crate::mcp::read::ReadTool::new(&gateway, &mut Vec::new()).expect("read tool");
+    let read = crate::mcp::read::ReadTool::new(&gateway);
     let adapter = PlatformToolAgentAdapter::new(std::sync::Arc::new(read), 1);
     let error = adapter
         .execute(
@@ -219,6 +224,7 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: true,
                 transparent_injections: injections,
+                allow_all_models: None,
                 model_ids: vec![],
                 spend_limit: None,
             })

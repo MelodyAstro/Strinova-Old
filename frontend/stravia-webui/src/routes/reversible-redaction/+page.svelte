@@ -1,6 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { tick } from 'svelte'
+import { snapshot } from '$app/navigation'
+import { page } from '$app/state'
+import { tick, untrack } from 'svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
@@ -28,7 +30,7 @@ import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
-import { renderSnippet } from '@tanstack/svelte-table'
+import { renderSnippet, type SortingState } from '@tanstack/svelte-table'
 import ListFilterIcon from '@lucide/svelte/icons/list-filter'
 import HistoryIcon from '@lucide/svelte/icons/history'
 import ScanTextIcon from '@lucide/svelte/icons/scan-text'
@@ -70,6 +72,106 @@ import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
+import { syncQueryParams } from '#lib/url-query-nav.js'
+import { parseEnumParam } from '#lib/url-query-state.js'
+import {
+  isPlainObject,
+  parseBoolean,
+  parseEnum,
+  parseFiniteNumber,
+  parseSortingState,
+  parseString,
+  readViewState,
+  writeViewState,
+} from '#lib/view-state-storage.js'
+
+const REDACTION_TABS = ['records', 'rules', 'test'] as const
+type RedactionTab = (typeof REDACTION_TABS)[number]
+
+const VIEW_STORAGE_KEY = 'stravia:reversible-redaction:view-v1'
+const HOUR_MS = 3_600_000
+const ORIGIN_FILTERS = ['all', 'builtin', 'custom'] as const
+type OriginFilter = (typeof ORIGIN_FILTERS)[number]
+const RULE_PAGE_SIZES = [10, 25, 50] as const
+type RulePageSize = (typeof RULE_PAGE_SIZES)[number]
+const RULE_SORT_IDS = ['rule', 'enabled'] as const
+const HIT_WINDOW_PRESET_SPANS = [6 * HOUR_MS, 24 * HOUR_MS, 72 * HOUR_MS, 168 * HOUR_MS] as const
+
+interface ReversibleRedactionSnapshot {
+  originFilter: string
+  ruleSearch: string
+  pagination: { pageIndex: number; pageSize: number }
+  ruleSorting: SortingState
+  hitWindow: HitWindow
+  testInput: string
+}
+
+type PersistedHitWindow =
+  | { live: true; custom: false; spanMs: number }
+  | { live: false; custom: true; spanMs: number; startAt: number; endAt: number }
+
+interface ReversibleRedactionPersistedView {
+  originFilter: OriginFilter
+  ruleSearch: string
+  pageSize: RulePageSize
+  ruleSorting: SortingState
+  hitWindow: PersistedHitWindow
+}
+
+interface ReversibleRedactionRestoredView {
+  originFilter?: OriginFilter
+  ruleSearch?: string
+  pageSize?: RulePageSize
+  ruleSorting?: SortingState
+  hitWindow?: HitWindow
+}
+
+function parsePresetHitSpan(value: unknown): number | undefined {
+  const spanMs = parseFiniteNumber(value)
+  return spanMs !== undefined && (HIT_WINDOW_PRESET_SPANS as readonly number[]).includes(spanMs) ? spanMs : undefined
+}
+
+function parseHitWindow(value: unknown): HitWindow | undefined {
+  if (!isPlainObject(value)) return undefined
+  const live = parseBoolean(value.live)
+  const custom = parseBoolean(value.custom)
+  if (live === true) {
+    const spanMs = parsePresetHitSpan(value.spanMs)
+    return spanMs !== undefined ? { live: true, custom: false, spanMs } : undefined
+  }
+  if (custom === true) {
+    const startAt = parseFiniteNumber(value.startAt)
+    const endAt = parseFiniteNumber(value.endAt)
+    return startAt !== undefined && endAt !== undefined && isValidHitRange(startAt, endAt)
+      ? customHitWindow(startAt, endAt)
+      : undefined
+  }
+  if (live === false && custom === false) {
+    const spanMs = parsePresetHitSpan(value.spanMs)
+    return spanMs !== undefined ? { live: true, custom: false, spanMs } : undefined
+  }
+  return undefined
+}
+
+function parseReversibleRedactionView(value: unknown): ReversibleRedactionRestoredView | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: ReversibleRedactionRestoredView = {}
+  const originFilter = parseEnum(value.originFilter, ORIGIN_FILTERS)
+  if (originFilter !== undefined) parsed.originFilter = originFilter
+  const ruleSearch = parseString(value.ruleSearch)
+  if (ruleSearch !== undefined) parsed.ruleSearch = ruleSearch
+  const pageSize = parseFiniteNumber(value.pageSize)
+  if (pageSize !== undefined && (RULE_PAGE_SIZES as readonly number[]).includes(pageSize)) {
+    parsed.pageSize = pageSize as RulePageSize
+  }
+  const ruleSorting = parseSortingState(value.ruleSorting, RULE_SORT_IDS)
+  if (ruleSorting !== undefined) parsed.ruleSorting = ruleSorting
+  const hitWindow = parseHitWindow(value.hitWindow)
+  if (hitWindow !== undefined) parsed.hitWindow = hitWindow
+  return parsed
+}
+
+const storedView = readViewState(VIEW_STORAGE_KEY, parseReversibleRedactionView)
 
 const settingKey = 'reversible_redaction_enabled'
 const queryKey = ['setting', settingKey]
@@ -82,16 +184,31 @@ const customRulesQuery = createQuery(() => customCredentialRulesQuery())
 let saving = $state(false)
 let saveError = $state('')
 const storedEnabled = $derived(settingQuery.data === 'true')
-let tab = $state('records')
+let tab = $derived<RedactionTab>(parseEnumParam(page.url.searchParams, 'tab', REDACTION_TABS, 'records'))
+let visitedRecords = $state(untrack(() => tab === 'records'))
+
+$effect(() => {
+  if (tab === 'records') visitedRecords = true
+})
+
+function selectTab(next: string): void {
+  if (!(REDACTION_TABS as readonly string[]).includes(next)) return
+  const target = next as RedactionTab
+  tab = target
+  if (target === 'records') visitedRecords = true
+  void syncQueryParams({ tab: target }, { defaults: { tab: 'records' } })
+}
 let ruleOpen = $state(false)
 let detailsOpen = $state(false)
 let selectedRule = $state.raw<CredentialRule>()
 let customSheet = $state<{ show: (rule: CustomCredentialRule | null) => void }>()
-let originFilter = $state('all')
+let originFilter = $state<string>(storedView?.originFilter ?? 'all')
 let savingRuleId = $state<string | null>(null)
 let ruleSaveError = $state('')
-let ruleSearch = $state('')
-let pagination = $state({ pageIndex: 0, pageSize: 25 })
+let ruleSearch = $state(storedView?.ruleSearch ?? '')
+let pagination = $state<{ pageIndex: number; pageSize: number }>({ pageIndex: 0, pageSize: storedView?.pageSize ?? 25 })
+let ruleSorting = $state.raw<SortingState>(storedView?.ruleSorting ?? [])
+const rulePageSize = $derived(pagination.pageSize)
 const rules = $derived(rulesQuery.data?.rules ?? [])
 const customRules = $derived(customRulesQuery.data ?? [])
 const ruleRows = $derived<RuleRow[]>([
@@ -172,7 +289,6 @@ function handleRuleRowClick({ event, original }: DataTableRowPointerEvent<RuleRo
   openRule(original)
 }
 
-const HOUR_MS = 3_600_000
 const windowPresets = $derived([
   { value: String(6 * HOUR_MS), label: m.stats_last_6h() },
   { value: String(24 * HOUR_MS), label: m.stats_last_24h() },
@@ -180,7 +296,7 @@ const windowPresets = $derived([
   { value: String(168 * HOUR_MS), label: m.stats_last_7d() },
 ])
 // 默认 7 天与观察记录的默认保留期一致，打开页面就能看到全部保留的命中。
-let hitWindow = $state.raw<HitWindow>({ live: true, custom: false, spanMs: 168 * HOUR_MS })
+let hitWindow = $state.raw<HitWindow>(storedView?.hitWindow ?? { live: true, custom: false, spanMs: 168 * HOUR_MS })
 let hitRecords = $state<{ reload: () => void }>()
 // 实时窗口的起点随时间推移，时间条每秒跟进一次；固定窗口不需要。
 let now = $state(Date.now())
@@ -234,6 +350,43 @@ let testing = $state(false)
 let testError = $state(false)
 let matches = $state.raw<CredentialMatch[]>()
 let resultsPane = $state<HTMLElement | null>(null)
+
+snapshot<ReversibleRedactionSnapshot>({
+  id: 'reversible-redaction',
+  capture: () => ({
+    originFilter,
+    ruleSearch,
+    pagination: { pageIndex: pagination.pageIndex, pageSize: pagination.pageSize },
+    ruleSorting: ruleSorting.map((entry) => ({ id: entry.id, desc: entry.desc })),
+    hitWindow: { ...hitWindow },
+    testInput,
+  }),
+  restore: (value) => {
+    originFilter = value.originFilter
+    ruleSearch = value.ruleSearch
+    pagination = { pageIndex: value.pagination.pageIndex, pageSize: value.pagination.pageSize }
+    ruleSorting = parseSortingState(value.ruleSorting, RULE_SORT_IDS) ?? []
+    hitWindow = { ...value.hitWindow }
+    testInput = value.testInput
+  },
+})
+
+$effect(() => {
+  const pageSize: RulePageSize = (RULE_PAGE_SIZES as readonly number[]).includes(rulePageSize)
+    ? (rulePageSize as RulePageSize)
+    : 25
+  const persistedHitWindow: PersistedHitWindow =
+    !hitWindow.live && hitWindow.custom
+      ? { live: false, custom: true, spanMs: hitWindow.spanMs, startAt: hitWindow.startAt, endAt: hitWindow.endAt }
+      : { live: true, custom: false, spanMs: hitWindow.spanMs }
+  writeViewState<ReversibleRedactionPersistedView>(VIEW_STORAGE_KEY, {
+    originFilter: parseEnum(originFilter, ORIGIN_FILTERS) ?? 'all',
+    ruleSearch,
+    pageSize,
+    ruleSorting,
+    hitWindow: persistedHitWindow,
+  })
+})
 
 async function setEnabled(enabled: boolean): Promise<void> {
   if (!settingQuery.isSuccess || saving || enabled === storedEnabled) return
@@ -345,8 +498,9 @@ function selectMatch(match: CredentialMatch): void {
         aria-label={m.credential_protection_rule_toggle({ name: row.name })} />
     </div>
   {:else}
-    <span class="text-xs text-muted-foreground"
-      >{row.rule.enabled ? m.common_enabled_status() : m.common_disabled_status()}</span>
+    <span class="text-xs text-muted-foreground">
+      {row.rule.enabled ? m.common_enabled_status() : m.common_disabled_status()}
+    </span>
   {/if}
 {/snippet}
 
@@ -358,8 +512,9 @@ function selectMatch(match: CredentialMatch): void {
     {:else}
       {@const keywords = patternKeywords(rule)}
       {#each keywords.slice(0, 3) as keyword (keyword)}
-        <Badge variant="secondary" class="h-auto max-w-full"
-          ><code class="whitespace-normal break-all">{keyword}</code></Badge>
+        <Badge variant="secondary" class="h-auto max-w-full">
+          <code class="whitespace-normal break-all">{keyword}</code>
+        </Badge>
       {/each}
       {#if keywords.length > 3}
         <span class="text-xs text-muted-foreground">+{formatNumber(keywords.length - 3)}</span>
@@ -372,8 +527,9 @@ function selectMatch(match: CredentialMatch): void {
 {#snippet builtinConditions(rule: CredentialRule)}
   <div class="flex flex-wrap items-center gap-1.5">
     {#each rule.keywords.slice(0, 3) as keyword (keyword)}
-      <Badge variant="secondary" class="h-auto max-w-full"
-        ><code class="whitespace-normal break-all">{keyword}</code></Badge>
+      <Badge variant="secondary" class="h-auto max-w-full">
+        <code class="whitespace-normal break-all">{keyword}</code>
+      </Badge>
     {/each}
     {#if rule.keywords.length > 3}
       <span class="text-xs text-muted-foreground">+{formatNumber(rule.keywords.length - 3)}</span>
@@ -414,8 +570,9 @@ function selectMatch(match: CredentialMatch): void {
           disabled={!settingQuery.isSuccess || saving}
           aria-busy={saving}
           aria-label={m.reversible_redaction_enable()} />
-        <span class="text-sm font-medium text-muted-foreground" aria-hidden="true"
-          >{storedEnabled ? m.common_enabled_status() : m.common_disabled_status()}</span>
+        <span class="text-sm font-medium text-muted-foreground" aria-hidden="true">
+          {storedEnabled ? m.common_enabled_status() : m.common_disabled_status()}
+        </span>
       </div>
     {/snippet}
   </PageHeader>
@@ -423,24 +580,27 @@ function selectMatch(match: CredentialMatch): void {
   {#if settingQuery.isError || saveError}
     <section class="route-section flex flex-col gap-3" aria-label={m.reversible_redaction_enable()}>
       {#if settingQuery.isError}
-        <Alert.Root variant="destructive"
-          ><Alert.Description>{m.reversible_redaction_load_failed()}</Alert.Description></Alert.Root>
-        <Button class="self-start" variant="outline" onclick={() => void settingQuery.refetch()}
-          >{m.common_retry()}</Button>
+        <Alert.Root variant="destructive">
+          <Alert.Description>{m.reversible_redaction_load_failed()}</Alert.Description>
+        </Alert.Root>
+        <Button class="self-start" variant="outline" onclick={() => void settingQuery.refetch()}>
+          {m.common_retry()}
+        </Button>
       {/if}
-      {#if saveError}<Alert.Root variant="destructive"><Alert.Description>{saveError}</Alert.Description></Alert.Root
-        >{/if}
+      {#if saveError}<Alert.Root variant="destructive">
+          <Alert.Description>{saveError}</Alert.Description>
+        </Alert.Root>{/if}
     </section>
   {/if}
 
   <Tabs.Root
-    bind:value={tab}
+    bind:value={() => tab, selectTab}
     class="credential-workspace relative min-h-0 min-w-0 gap-0 rounded-lg border bg-background">
     <div class="workspace-toolbar">
       <Tabs.List aria-label={m.reversible_redaction_title()}>
         <Tabs.Trigger value="records"><HistoryIcon />{m.credential_protection_records_tab()}</Tabs.Trigger>
-        <Tabs.Trigger value="rules"
-          ><ListFilterIcon />{m.credential_protection_catalog_title()}
+        <Tabs.Trigger value="rules">
+          <ListFilterIcon />{m.credential_protection_catalog_title()}
           {#if rulesQuery.isSuccess}<Badge variant="secondary">{formatNumber(ruleRows.length)}</Badge>{/if}
         </Tabs.Trigger>
         <Tabs.Trigger value="test"><ScanTextIcon />{m.credential_protection_test_tab()}</Tabs.Trigger>
@@ -467,7 +627,9 @@ function selectMatch(match: CredentialMatch): void {
               variant="ghost"
               size="icon-sm"
               aria-label={m.credential_protection_records_refresh()}
-              onclick={() => hitRecords?.reload()}><RefreshCwIcon /></Button>
+              onclick={() => hitRecords?.reload()}>
+              <RefreshCwIcon />
+            </Button>
           {/snippet}
         </TimeWindowControls>
       {:else if tab === 'rules'}
@@ -486,8 +648,9 @@ function selectMatch(match: CredentialMatch): void {
               type="single"
               bind:value={originFilter}
               onValueChange={() => (pagination = { ...pagination, pageIndex: 0 })}>
-              <Select.Trigger class="w-36" aria-label={m.credential_custom_filter_label()}
-                >{originFilterLabel}</Select.Trigger>
+              <Select.Trigger class="w-36" aria-label={m.credential_custom_filter_label()}>
+                {originFilterLabel}
+              </Select.Trigger>
               <Select.Content>
                 <Select.Group>
                   <Select.Item value="all">{m.credential_custom_filter_all()}</Select.Item>
@@ -505,24 +668,29 @@ function selectMatch(match: CredentialMatch): void {
       {/if}
     </div>
 
-    <Tabs.Content value="records" class="flex min-h-0 min-w-0 flex-col">
+    <Tabs.Content
+      value="records"
+      hidden={tab !== 'records'}
+      inert={tab !== 'records'}
+      aria-hidden={tab !== 'records' ? 'true' : undefined}
+      class={tab === 'records' ? 'flex min-h-0 min-w-0 flex-col' : 'hidden min-h-0 min-w-0 flex-col'}>
       <section class="workspace-panel" aria-labelledby="credential-discoveries-title">
         <h2 id="credential-discoveries-title" class="sr-only">
           {m.credential_protection_discoveries_title()}
         </h2>
-        <HitRecords
-          bind:this={hitRecords}
-          active={tab === 'records'}
-          range={hitWindow}
-          {ruleNames}
-          rulesPending={rulesQuery.isPending || customRulesQuery.isPending}
-          onOpenRule={(ruleId: string) => {
-            const row = ruleRowById.get(ruleId)
-            if (row) openRule(row)
-          }}
-          onTest={() => {
-            tab = 'test'
-          }} />
+        {#if visitedRecords}
+          <HitRecords
+            bind:this={hitRecords}
+            active={tab === 'records'}
+            range={hitWindow}
+            {ruleNames}
+            rulesPending={rulesQuery.isPending || customRulesQuery.isPending}
+            onOpenRule={(ruleId: string) => {
+              const row = ruleRowById.get(ruleId)
+              if (row) openRule(row)
+            }}
+            onTest={() => selectTab('test')} />
+        {/if}
       </section>
     </Tabs.Content>
 
@@ -562,20 +730,22 @@ function selectMatch(match: CredentialMatch): void {
             loading={rulesQuery.isPending}
             loadingRows={8}
             paginator
+            bind:sorting={ruleSorting}
             bind:pagination
             pageSizeOptions={[10, 25, 50]}
             onRowClick={handleRuleRowClick}>
             {#snippet empty()}
-              <Empty.Root
-                ><Empty.Header
-                  ><Empty.Media variant="icon"><ListFilterIcon /></Empty.Media>
+              <Empty.Root>
+                <Empty.Header>
+                  <Empty.Media variant="icon"><ListFilterIcon /></Empty.Media>
                   <Empty.Title>{m.credential_protection_catalog_title()}</Empty.Title>
-                  <Empty.Description
-                    >{originFilter === 'custom' && !customRules.length
+                  <Empty.Description>
+                    {originFilter === 'custom' && !customRules.length
                       ? m.credential_custom_empty()
                       : ruleRows.length
                         ? m.credential_protection_catalog_no_results()
-                        : m.credential_protection_catalog_empty()}</Empty.Description>
+                        : m.credential_protection_catalog_empty()}
+                  </Empty.Description>
                 </Empty.Header>
               </Empty.Root>
             {/snippet}
@@ -614,12 +784,14 @@ function selectMatch(match: CredentialMatch): void {
                     }} />
                 </Field.Field>
                 <Field.Field orientation="horizontal" class="flex-wrap">
-                  <Button type="submit" disabled={testing || !testInput.length} aria-busy={testing}
-                    >{#if testing}<Spinner data-icon="inline-start" />{/if}{testing
+                  <Button type="submit" disabled={testing || !testInput.length} aria-busy={testing}>
+                    {#if testing}<Spinner data-icon="inline-start" />{/if}{testing
                       ? m.credential_protection_tester_running()
-                      : m.credential_protection_tester_submit()}</Button>
-                  <Button type="button" variant="outline" disabled={testing} onclick={clearTest}
-                    >{m.credential_protection_tester_clear()}</Button>
+                      : m.credential_protection_tester_submit()}
+                  </Button>
+                  <Button type="button" variant="outline" disabled={testing} onclick={clearTest}>
+                    {m.credential_protection_tester_clear()}
+                  </Button>
                 </Field.Field>
               </Field.Group>
             </form>
@@ -635,23 +807,25 @@ function selectMatch(match: CredentialMatch): void {
             aria-busy={testing}>
             <h3 id="test-results-title" class="mb-4 text-sm font-medium">{m.credential_protection_results_title()}</h3>
             {#if testing}
-              <Empty.Root
-                ><Empty.Header
-                  ><Empty.Media><Spinner /></Empty.Media><Empty.Description role="status"
-                    >{m.credential_protection_tester_running()}</Empty.Description
-                  ></Empty.Header
-                ></Empty.Root>
+              <Empty.Root>
+                <Empty.Header>
+                  <Empty.Media><Spinner /></Empty.Media><Empty.Description role="status">
+                    {m.credential_protection_tester_running()}
+                  </Empty.Description>
+                </Empty.Header>
+              </Empty.Root>
             {:else if matches === undefined && !testError}
-              <Empty.Root class="min-h-64"
-                ><Empty.Header
-                  ><Empty.Media variant="icon"><ScanTextIcon /></Empty.Media>
+              <Empty.Root class="min-h-64">
+                <Empty.Header>
+                  <Empty.Media variant="icon"><ScanTextIcon /></Empty.Media>
                   <Empty.Title>{m.credential_protection_test_ready()}</Empty.Title>
                   <Empty.Description>{m.credential_protection_test_ready_hint()}</Empty.Description>
-                </Empty.Header></Empty.Root>
+                </Empty.Header>
+              </Empty.Root>
             {/if}
-            {#if testError}<Alert.Root variant="destructive"
-                ><Alert.Description>{m.credential_protection_tester_failed()}</Alert.Description></Alert.Root
-              >{/if}
+            {#if testError}<Alert.Root variant="destructive">
+                <Alert.Description>{m.credential_protection_tester_failed()}</Alert.Description>
+              </Alert.Root>{/if}
             {#if matches}
               <div role="status" class="text-sm">
                 {matches.length
@@ -751,8 +925,9 @@ function selectMatch(match: CredentialMatch): void {
           {#if selectedRule.keywords.length}
             <div class="flex flex-wrap gap-1.5">
               {#each selectedRule.keywords as keyword (keyword)}
-                <Badge variant="secondary" class="h-auto max-w-full"
-                  ><code class="whitespace-normal break-all">{keyword}</code></Badge>
+                <Badge variant="secondary" class="h-auto max-w-full">
+                  <code class="whitespace-normal break-all">{keyword}</code>
+                </Badge>
               {/each}
             </div>
           {:else}
@@ -788,8 +963,9 @@ function selectMatch(match: CredentialMatch): void {
               {#each selectedRule.components as component (component.id)}
                 <li class="flex flex-col gap-1 py-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-sm font-medium"
-                      >{ruleNames.get(component.id) ?? m.credential_protection_component_unknown()}</span>
+                    <span class="text-sm font-medium">
+                      {ruleNames.get(component.id) ?? m.credential_protection_component_unknown()}
+                    </span>
                     <Badge variant={component.optional ? 'secondary' : 'outline'}>
                       {component.optional
                         ? m.credential_protection_component_optional()
@@ -834,7 +1010,7 @@ function selectMatch(match: CredentialMatch): void {
           class="self-start"
           onclick={() => {
             ruleOpen = false
-            tab = 'test'
+            selectTab('test')
           }}>
           {m.credential_protection_test_tab()}<ArrowRightIcon data-icon="inline-end" />
         </Button>
@@ -847,8 +1023,8 @@ function selectMatch(match: CredentialMatch): void {
   <Sheet.Content
     closeLabel={m.common_close()}
     class="data-[side=right]:w-full data-[side=right]:sm:max-w-xl overflow-y-auto">
-    <Sheet.Header
-      ><Sheet.Title>{m.credential_protection_details()}</Sheet.Title>
+    <Sheet.Header>
+      <Sheet.Title>{m.credential_protection_details()}</Sheet.Title>
       <Sheet.Description>{m.reversible_redaction_summary()}</Sheet.Description>
     </Sheet.Header>
     <div class="flex flex-col gap-5 px-4 pb-6">
@@ -863,10 +1039,10 @@ function selectMatch(match: CredentialMatch): void {
         <p>{m.credential_protection_hits_limits()}</p>
       </div>
       <Accordion.Root type="single">
-        <Accordion.Item value="shared-conditions"
-          ><Accordion.Trigger>{m.credential_protection_catalog_conditions()}</Accordion.Trigger>
-          <Accordion.Content
-            ><div class="flex flex-col gap-3">
+        <Accordion.Item value="shared-conditions">
+          <Accordion.Trigger>{m.credential_protection_catalog_conditions()}</Accordion.Trigger>
+          <Accordion.Content>
+            <div class="flex flex-col gap-3">
               <p class="text-sm text-muted-foreground">{m.credential_protection_catalog_intro()}</p>
               <p class="text-sm text-muted-foreground">{m.credential_protection_catalog_path_note()}</p>
               <p class="text-sm text-muted-foreground">{m.credential_protection_rule_conditions_help()}</p>
@@ -881,7 +1057,8 @@ function selectMatch(match: CredentialMatch): void {
                     ? m.credential_protection_catalog_failed()
                     : m.credential_protection_catalog_loading()}
                 </p>{/if}
-            </div></Accordion.Content>
+            </div>
+          </Accordion.Content>
         </Accordion.Item>
       </Accordion.Root>
     </div>

@@ -11,7 +11,6 @@ pub(super) async fn configure_gateway_extensions(
     mut mcp_tools: Vec<Arc<dyn McpTool>>,
     mut agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
 ) -> anyhow::Result<()> {
-    agent_definitions.push(stravia_web_search::local_search_definition());
     agent_definitions.push(stravia_media::media_definition());
     agent_definitions.push(stravia_media::audio_definition());
     gateway
@@ -21,7 +20,6 @@ pub(super) async fn configure_gateway_extensions(
     let web_platform_tools = web_access::internal_platform_tools(gateway);
     let mut runner_tools: Vec<Arc<dyn agent::AgentTool>> = tools
         .iter()
-        .filter(|tool| tool.read_domain().is_none())
         .map(|tool| {
             Arc::new(agent::PlatformToolAgentAdapter::new(Arc::clone(tool), 1))
                 as Arc<dyn agent::AgentTool>
@@ -42,8 +40,6 @@ pub(super) async fn configure_gateway_extensions(
             1,
         )));
     }
-    let report_validator = Arc::new(stravia_web_search::SearchReportValidator);
-    let local_search_evidence = Arc::new(stravia_web_search::LocalSearchEvidenceStore::default());
     let model = Arc::clone(&gateway.model_turn);
     let mut runner = agent::AgentRunner::new(
         gateway.agent_definitions.clone(),
@@ -63,23 +59,6 @@ pub(super) async fn configure_gateway_extensions(
     .with_run_lifecycles(vec![Arc::new(WebAccessAgentRunLifecycle {
         service: gateway.web_access(),
     })])
-    .with_output_validator(
-        stravia_runtime_contract::agent::AgentDefinitionId::new(
-            stravia_web_search::LOCAL_SEARCH_DEFINITION_ID,
-        ),
-        stravia_web_search::LOCAL_SEARCH_DEFINITION_REVISION,
-        Arc::new(stravia_web_search::LocalSearchOutputValidator::new(
-            Arc::clone(&report_validator),
-            Arc::clone(&local_search_evidence),
-        )),
-    )
-    .with_capability_model_authorization(
-        stravia_runtime_contract::agent::AgentDefinitionId::new(
-            stravia_web_search::LOCAL_SEARCH_DEFINITION_ID,
-        ),
-        stravia_web_search::LOCAL_SEARCH_DEFINITION_REVISION,
-        agent::CapabilityModelAuthorization::WebSearch,
-    )
     .with_capability_model_authorization(
         stravia_runtime_contract::agent::AgentDefinitionId::new(stravia_media::MEDIA_DEFINITION_ID),
         stravia_media::MEDIA_DEFINITION_REVISION,
@@ -146,19 +125,20 @@ pub(super) async fn configure_gateway_extensions(
             ))),
         )),
         Arc::clone(&gateway.turn_chains),
-        Arc::new(stravia_web_search::LocalSearchBackend::new(
-            Arc::new(web_search::host::LocalAgentHost(runner)),
-            local_search_evidence,
-        )),
         Arc::new(stravia_web_search::ExternalSearchBackend::new(Arc::new(
             web_search::host::SearchHost(gateway.clone()),
         ))),
-        report_validator,
         Arc::new(GatewayWebSearchAuthorizer {
             gateway: gateway.clone(),
         }),
     );
     *gateway.web_search_runner_state.write().await = Some(search_runner);
+    if tools
+        .iter()
+        .any(|tool| tool.external_name() == crate::media_generation::platform::TOOL_NAME)
+    {
+        anyhow::bail!("StraviaGenerate is reserved for the built-in media generation tool");
+    }
     let generate = crate::media_generation::platform::GenerateTool::new(gateway);
     hooks.push(crate::media_generation::platform::hook(generate.clone()));
     tools.push(Arc::new(generate.clone()));
@@ -188,50 +168,18 @@ impl stravia_web_search::SearchRunAuthorizer for GatewayWebSearchAuthorizer {
         principal: &stravia_runtime_contract::Principal,
         binding: &stravia_web_search::ResolvedWebSearchBackend,
     ) -> Result<(), stravia_web_search::WebSearchError> {
-        if let Err(denial) = self
-            .gateway
-            .policy_allows_capability(
-                principal.api_key_id(),
-                crate::policy::PolicyCapability::WebSearch,
-            )
-            .await
-        {
-            tracing::warn!(
-                api_key_id = ?principal.api_key_id(),
-                code = denial.code.as_str(),
-                reason = denial.message.as_str(),
-                "policy denied web search capability"
-            );
-            return Err(web_search_authorization_error());
-        }
-        proxy::security::Security::new(self.gateway.storage.auth())
-            .authorize_principal_capability(principal)
+        self.gateway
+            .authorize_capability(principal, crate::policy::PolicyCapability::WebSearch)
             .await
             .map_err(|_| web_search_authorization_error())?;
-        // Local 绑定内部记录键，External 仍绑定公开模型名。
-        let routes = self.gateway.storage.routes();
-        let route = match binding {
-            stravia_web_search::ResolvedWebSearchBackend::Local { model_id } => {
-                routes.list_active().await.map(|routes| {
-                    routes
-                        .into_iter()
-                        .find(|route| route.id.as_str() == model_id.as_str())
-                })
-            }
-            stravia_web_search::ResolvedWebSearchBackend::External { route_id } => {
-                routes.get(route_id).await
-            }
-        };
+        let stravia_web_search::ResolvedWebSearchBackend::External { route_id } = binding;
+        let route = self.gateway.storage.routes().get(route_id).await;
         // 能力准入由固定版本的 Vendor 操作负责；兼容更新后的能力变化不能撤销旧调用。
         // Principal 权限与 Route 启用状态仍在执行期间持续重验。
         route
             .map_err(|_| web_search_authorization_error())?
             .filter(|route| route.is_enabled)
             .ok_or_else(web_search_authorization_error)?;
-        proxy::security::Security::new(self.gateway.storage.auth())
-            .authorize_principal_capability(principal)
-            .await
-            .map_err(|_| web_search_authorization_error())?;
         Ok(())
     }
 }
@@ -265,9 +213,7 @@ impl agent::AgentToolAuthorizer for GatewayAgentToolAuthorizer {
             .find(|route| route.id == model_id)
             .ok_or_else(agent_tool_authorization_error)?;
         let security = crate::proxy::security::Security::new(self.storage.auth());
-        let capability_owned = definition_id.as_str()
-            == stravia_web_search::LOCAL_SEARCH_DEFINITION_ID
-            || definition_id.as_str() == stravia_media::MEDIA_DEFINITION_ID
+        let capability_owned = definition_id.as_str() == stravia_media::MEDIA_DEFINITION_ID
             || definition_id.as_str() == stravia_media::AUDIO_DEFINITION_ID;
         if capability_owned {
             security.authorize_principal_capability(principal).await
@@ -325,14 +271,17 @@ fn hook_runtime_with_web_search(
     mut tools: Vec<Arc<dyn PlatformTool>>,
     dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
 ) -> anyhow::Result<(HookRuntime, crate::mcp::read::ReadTool)> {
-    let (builtin_hooks, builtin_tools) = stravia_web_search::builtin_extensions(Arc::new(
+    if tools
+        .iter()
+        .any(|tool| tool.external_name() == crate::mcp::read::TOOL_NAME)
+    {
+        anyhow::bail!("StraviaRead is reserved for the built-in read tool");
+    }
+    hooks.push(stravia_web_search::web_search_hook(Arc::new(
         web_search::host::SearchHost(gateway.clone()),
-    ));
-    hooks.extend(builtin_hooks);
-    tools.extend(builtin_tools);
-    tools.extend(media::platform_tools(gateway));
+    )));
     hooks.push(media::planning_hook(gateway));
-    let read_tool = crate::mcp::read::ReadTool::new(gateway, &mut tools)?;
+    let read_tool = crate::mcp::read::ReadTool::new(gateway);
     tools.push(Arc::new(read_tool.clone()));
     hooks.push(Arc::new(crate::mcp::read::ReadPlanningHook {
         tool: read_tool.clone(),

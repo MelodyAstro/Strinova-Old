@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+export type UpdateChannel = 'release' | 'beta'
 export type UpdateCheckStatus = 'idle' | 'up-to-date' | 'available' | 'error'
 export type ProductUpdatePhase =
   'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'error'
@@ -22,12 +23,42 @@ export interface UpdateFailure {
 
 export interface UpdateStatus {
   current_version: string
+  channel: UpdateChannel
   check_status: UpdateCheckStatus
   last_success_at: string | null
   last_failure: UpdateFailure | null
   available_update: AvailableUpdate | null
   skipped: boolean
   download_supported: boolean
+}
+
+export interface ReleaseNotesEntry {
+  version: string
+  tag_name: string
+  prerelease: boolean
+  published_at: string
+  release_url: string
+  format: string
+  default_locale: string
+  locales: Record<string, string>
+}
+
+export interface UpdateReleaseNotes {
+  current_version: string
+  target_version: string | null
+  channel: UpdateChannel
+  entries: ReleaseNotesEntry[]
+}
+
+export interface LocalizedReleaseNotes {
+  locale: string
+  fallback: boolean
+  markdown: string
+}
+
+export interface ReleaseNotesDialogTarget {
+  version: string
+  releaseUrl: string | null
 }
 
 export interface DesktopUpdateSnapshot {
@@ -48,7 +79,9 @@ export interface DesktopUpdateProgress {
 export interface UpdateApi {
   get(): Promise<UpdateStatus>
   check(mode: 'automatic' | 'manual'): Promise<UpdateStatus>
+  setChannel(channel: UpdateChannel): Promise<UpdateStatus>
   skip(version: string | null): Promise<UpdateStatus>
+  notes?(version?: string): Promise<UpdateReleaseNotes>
 }
 
 export interface DesktopUpdateBridge {
@@ -56,6 +89,7 @@ export interface DesktopUpdateBridge {
   download(version: string): Promise<DesktopUpdateSnapshot>
   install(): Promise<void>
   onProgress(listener: (progress: DesktopUpdateProgress) => void): Promise<() => void>
+  onState?(listener: (snapshot: DesktopUpdateSnapshot) => void): Promise<() => void>
 }
 
 export interface ProductUpdateViewState {
@@ -72,6 +106,7 @@ export interface ProductUpdateCoordinatorSnapshot {
   status: UpdateStatus | null
   state: ProductUpdateViewState
   notification: AvailableUpdate | null
+  notesDialog: ReleaseNotesDialogTarget | null
 }
 
 type SnapshotListener = (snapshot: ProductUpdateCoordinatorSnapshot) => void
@@ -90,17 +125,48 @@ export function supportsInAppInstallProgress(userAgent: string): boolean {
   return !userAgent.includes('Windows')
 }
 
+export function isPrereleaseVersion(version: string): boolean {
+  const withoutBuild = version.split('+', 1)[0] ?? ''
+  return withoutBuild.includes('-')
+}
+
+export function formatVersionLabel(version: string): string {
+  const trimmed = version.trim()
+  if (!trimmed) return ''
+  return trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed : `v${trimmed}`
+}
+
+export function selectReleaseNotesLocale(entry: ReleaseNotesEntry, uiLocale: string): LocalizedReleaseNotes {
+  const normalized = uiLocale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
+  const exact = entry.locales[normalized]
+  if (exact && exact.trim().length > 0) {
+    return { locale: normalized, fallback: false, markdown: exact }
+  }
+  const fallbackDefault = entry.locales[entry.default_locale]
+  if (fallbackDefault && fallbackDefault.trim().length > 0) {
+    return { locale: entry.default_locale, fallback: true, markdown: fallbackDefault }
+  }
+  const firstAvailable = Object.entries(entry.locales).find(([, value]) => value.trim().length > 0)
+  if (firstAvailable) {
+    return { locale: firstAvailable[0], fallback: true, markdown: firstAvailable[1] }
+  }
+  return { locale: normalized, fallback: true, markdown: '' }
+}
+
 export class ProductUpdateController {
   status: UpdateStatus | null = null
   state: ProductUpdateViewState = initialViewState
   notification: AvailableUpdate | null = null
+  notesDialog: ReleaseNotesDialogTarget | null = null
 
   readonly #api: UpdateApi
   readonly #desktop: DesktopUpdateBridge | null
   readonly #listener: SnapshotListener
   readonly #notifiedVersions = new Set<string>()
   #automaticStarted = false
+  #loadInFlight: Promise<void> | null = null
   #checkInFlight: Promise<UpdateStatus> | null = null
+  #stateEpoch = 0
 
   constructor(
     api: UpdateApi,
@@ -113,11 +179,39 @@ export class ProductUpdateController {
   }
 
   async load(): Promise<void> {
+    if (this.#loadInFlight) return this.#loadInFlight
+    const task = this.executeLoad(this.#stateEpoch)
+    this.#loadInFlight = task
     try {
-      this.applyStatus(await this.#api.get())
+      await task
+    } finally {
+      if (this.#loadInFlight === task) {
+        this.#loadInFlight = null
+      }
+    }
+  }
+
+  private async executeLoad(epoch: number): Promise<void> {
+    try {
+      const status = await this.#api.get()
+      if (epoch !== this.#stateEpoch) return
+      if (this.#checkInFlight) {
+        if (!this.status) {
+          this.status = status
+          this.publish()
+        }
+        return
+      }
+      this.applyStatus(status)
     } catch (error) {
-      this.state = { ...initialViewState, phase: 'error', error: errorMessage(error) }
-      this.publish()
+      if (
+        epoch === this.#stateEpoch &&
+        !this.#checkInFlight &&
+        !['downloading', 'downloaded', 'installing'].includes(this.state.phase)
+      ) {
+        this.state = { ...initialViewState, phase: 'error', error: errorMessage(error) }
+        this.publish()
+      }
     }
   }
 
@@ -152,6 +246,37 @@ export class ProductUpdateController {
     }
   }
 
+  async silentCheck(): Promise<UpdateCheckStatus | null> {
+    if (this.status?.last_failure?.code === 'UPDATE_CHECK_DISABLED') return null
+    try {
+      return (await this.check('automatic')).check_status
+    } catch {
+      return null
+    }
+  }
+
+  async setChannel(channel: UpdateChannel): Promise<UpdateStatus> {
+    if (['downloading', 'installing'].includes(this.state.phase)) {
+      if (this.status) return this.status
+      throw new Error('Cannot change update channel while an update is in progress')
+    }
+    const status = await this.#api.setChannel(channel)
+    this.#stateEpoch += 1
+    this.#loadInFlight = null
+    this.#checkInFlight = null
+    this.notification = null
+    if (
+      this.state.phase === 'downloaded' &&
+      this.state.targetVersion &&
+      channel === 'release' &&
+      isPrereleaseVersion(this.state.targetVersion)
+    ) {
+      this.state = { ...initialViewState }
+    }
+    this.applyStatus(status)
+    return status
+  }
+
   async skipAvailableVersion(): Promise<void> {
     const version = this.status?.available_update?.version
     if (!version) return
@@ -171,12 +296,33 @@ export class ProductUpdateController {
 
   async connectDesktopBridge(): Promise<() => void> {
     if (!this.#desktop) return () => undefined
-    this.applyDesktopSnapshot(await this.#desktop.snapshot())
-    return this.#desktop.onProgress((progress) => {
+    const unlistenProgress = await this.#desktop.onProgress((progress) => {
       if (this.state.phase !== 'downloading' || this.state.targetVersion !== progress.target_version) return
       this.state = { ...this.state, downloadedBytes: progress.downloaded_bytes, totalBytes: progress.total_bytes }
       this.publish()
     })
+    let unlistenState: (() => void) | null = null
+    if (this.#desktop.onState) {
+      try {
+        unlistenState = await this.#desktop.onState((snapshot) => {
+          this.applyDesktopSnapshot(snapshot)
+        })
+      } catch (error) {
+        unlistenProgress()
+        throw error
+      }
+    }
+    try {
+      this.applyDesktopSnapshot(await this.#desktop.snapshot())
+    } catch (error) {
+      unlistenState?.()
+      unlistenProgress()
+      throw error
+    }
+    return () => {
+      unlistenState?.()
+      unlistenProgress()
+    }
   }
 
   async downloadAvailableUpdate(): Promise<void> {
@@ -225,8 +371,20 @@ export class ProductUpdateController {
     this.publish()
   }
 
+  openNotesDialog(version: string, releaseUrl: string | null = null): void {
+    this.notesDialog = { version, releaseUrl }
+    this.publish()
+  }
+
+  closeNotesDialog(): void {
+    if (!this.notesDialog) return
+    this.notesDialog = null
+    this.publish()
+  }
+
   private async check(mode: 'automatic' | 'manual'): Promise<UpdateStatus> {
     if (this.#checkInFlight) return this.#checkInFlight
+    const epoch = this.#stateEpoch
     if (!['downloading', 'downloaded', 'installing'].includes(this.state.phase)) {
       this.state = { ...this.state, phase: 'checking', error: null }
       this.publish()
@@ -235,10 +393,24 @@ export class ProductUpdateController {
     this.#checkInFlight = request
     try {
       const status = await request
-      this.applyStatus(status)
-      return status
+      if (epoch === this.#stateEpoch) {
+        this.applyStatus(status)
+      }
+      return this.status ?? status
+    } catch (error) {
+      if (epoch === this.#stateEpoch && this.state.phase === 'checking') {
+        this.state = {
+          ...initialViewState,
+          phase: this.status?.check_status ?? 'idle',
+          targetVersion: this.status?.available_update?.version ?? null,
+        }
+        this.publish()
+      }
+      throw error
     } finally {
-      this.#checkInFlight = null
+      if (this.#checkInFlight === request) {
+        this.#checkInFlight = null
+      }
     }
   }
 
@@ -275,7 +447,12 @@ export class ProductUpdateController {
   }
 
   private publish(): void {
-    this.#listener({ status: this.status, state: this.state, notification: this.notification })
+    this.#listener({
+      status: this.status,
+      state: this.state,
+      notification: this.notification,
+      notesDialog: this.notesDialog,
+    })
   }
 }
 
@@ -288,6 +465,8 @@ export function createDesktopUpdateBridge(): DesktopUpdateBridge {
     },
     onProgress: (listener) =>
       listen<DesktopUpdateProgress>('stravia://product-update-progress', (event) => listener(event.payload)),
+    onState: (listener) =>
+      listen<DesktopUpdateSnapshot>('stravia://product-update-state', (event) => listener(event.payload)),
   }
 }
 

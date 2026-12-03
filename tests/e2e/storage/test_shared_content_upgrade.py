@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -41,7 +42,9 @@ from tests.common.observation_contents import (
 from tests.e2e.admin.test_credential_protection import discovery_hit, discoveries
 from tests.e2e.admin.test_observations import _detail
 from tests.e2e.admin.test_reversible_redaction import REFERENCE, SECRET, echo_provider
-from tests.e2e.storage.conftest import REPO_ROOT, storage_harness_binary
+from tests.e2e.storage.conftest import (
+    REPO_ROOT, load_pg_url, make_isolated_schema, postgres_dsn_for_schema, storage_harness_binary,
+)
 from tests.e2e.storage.test_interaction_continuation import continuation_provider, replay_round
 
 # 原生压缩的 Target 指纹把 Provider 的 base_url 算进了命名空间，fixture 因此固定使用
@@ -197,6 +200,59 @@ def gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
     return contents
 
 
+def _is_empty_thought_signature_carrier(part: dict[str, Any]) -> bool:
+    return (
+        set(part) == {"text", "thought", "thoughtSignature"}
+        and part["text"] == ""
+        and part["thought"] is True
+        and isinstance(part["thoughtSignature"], str)
+    )
+
+
+def _is_unsigned_non_thought_text(part: dict[str, Any]) -> bool:
+    return (
+        isinstance(part.get("text"), str)
+        and part.get("thought") is not True
+        and "thoughtSignature" not in part
+    )
+
+
+def expected_gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """将录制于连续 model 合并之前的旧 fixture 期望投影到当前 Gemini wire 形态。
+
+    编码器会把同一轮连续的 `role: model` 合并为单个 content，并将紧随无签名正文之后的
+    空文本 thoughtSignature 载体吸附回前一条正文 part；对实际请求 `actual` 不做此合并，
+    以确保实际输出严格满足新 wire 契约。
+    """
+    merged: list[dict[str, Any]] = []
+    for content in gemini_content_parts(body):
+        if (
+            merged
+            and set(content) == {"role", "parts"}
+            and set(merged[-1]) == {"role", "parts"}
+            and content["role"] == "model"
+            and merged[-1]["role"] == "model"
+        ):
+            merged[-1]["parts"].extend(dict(part) for part in content["parts"])
+        elif content.get("role") == "model":
+            merged.append({**content, "parts": [dict(part) for part in content.get("parts", [])]})
+        else:
+            merged.append(content)
+
+    for content in merged:
+        if content.get("role") != "model":
+            continue
+        parts = content.get("parts", [])
+        index = 1
+        while index < len(parts):
+            if _is_empty_thought_signature_carrier(parts[index]) and _is_unsigned_non_thought_text(parts[index - 1]):
+                parts[index - 1]["thoughtSignature"] = parts[index]["thoughtSignature"]
+                del parts[index]
+            else:
+                index += 1
+    return merged
+
+
 def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
     """Turn 内容与 Marker 回放：保留旧上游请求的内容、签名和顺序。"""
     expectations = fixture["expectations"]
@@ -208,7 +264,7 @@ def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]
             assert {k: v for k, v in actual.items() if k != "contents"} == {
                 k: v for k, v in expected.items() if k != "contents"
             }
-            assert gemini_content_parts(actual) == gemini_content_parts(expected), scenario
+            assert gemini_content_parts(actual) == expected_gemini_content_parts(expected), scenario
             gemini = json.dumps(actual)
         else:
             assert actual == expected, scenario
@@ -296,12 +352,16 @@ def assert_observation_converted(env: dict[str, Any], fixture: dict[str, Any]) -
             assert detail["input_text"] == masked(expected["input_preview"]), interaction_id
             assert input_text(env, detail["interaction"]) == masked(expected["input_preview"])
             # 详情的 output_text 是整条 Interaction 的可见输出，与旧 visible_tail 同口径；
-            # 摘要只引用最新一个可见块，所以它是详情输出的结尾。
+            # 摘要按顺序引用全部可见块，因此展开后与详情可见输出内容一致（块间统一以空行分隔）。
             tail = masked(expected["visible_tail"]).strip()
-            latest_block = output_text(env, detail["interaction"]).strip()
+            summary_output = output_text(env, detail["interaction"]).strip()
             assert detail["output_text"].strip() == tail, (interaction_id, detail["output_text"], tail)
-            assert bool(latest_block) == bool(tail), interaction_id
-            assert tail.endswith(latest_block), (interaction_id, latest_block, tail)
+            assert bool(summary_output) == bool(tail), interaction_id
+            assert re.sub(r"\s+", "", summary_output) == re.sub(r"\s+", "", tail), (
+                interaction_id,
+                summary_output,
+                tail,
+            )
         except AssertionError as error:
             problems.append(f"{interaction_id}: {error!r}"[:900])
 
@@ -447,3 +507,66 @@ def test_upgrade_does_not_shorten_dependency_expiry_across_retention_sweep(
         )
         assert status == 200 and body["ok"] is True, body
         assert_dependency_resolution(env, fixture)
+
+
+def test_postgres_insert_fixture_advances_serial_sequences_regardless_of_plan_order() -> None:
+    """隔离 schema 下推进序列不得因优化器先评估跨 schema 表名而触发 UndefinedTable。"""
+    import psycopg
+
+    pg_url = load_pg_url()
+    assert pg_url, "PostgreSQL regression test requires DB_URL"
+    schema = make_isolated_schema("stravia_shared_content_seq")
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        schema_dsn = postgres_dsn_for_schema(pg_url, schema)
+        with psycopg.connect(schema_dsn) as conn:
+            conn.execute("CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE SEQUENCE observation_event_sequence")
+            conn.execute("CREATE TABLE observation_events (sequence BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE turn_scopes (id BIGSERIAL PRIMARY KEY, principal TEXT NOT NULL)")
+            conn.execute("CREATE TABLE empty_serial (id BIGSERIAL PRIMARY KEY, label TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE identity_items ("
+                "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, label TEXT NOT NULL)"
+            )
+            conn.commit()
+
+        mini_fixture = {
+            "schema_version": 36,
+            "recorded_at": 1000,
+            "order": ["observation_events", "turn_scopes", "identity_items"],
+            "time_columns": {"observation_events": [], "turn_scopes": [], "identity_items": []},
+            "tables": {
+                "observation_events": {"columns": ["sequence"], "rows": [[7]]},
+                "turn_scopes": {"columns": ["id", "principal"], "rows": [[42, "p1"]]},
+                "identity_items": {"columns": ["id", "label"], "rows": [[9, "i1"]]},
+            },
+            "settings": {"log_retention_days": "30", "reversible_redaction_enabled": "true"},
+        }
+        # 强制顺序连接路径（pg_class ⋈ pg_attribute 先于 pg_namespace），复现 CI 优化器下推场景。
+        forced_opts = urllib.parse.quote(
+            f"-csearch_path={schema} -cenable_indexscan=off -cenable_bitmapscan=off",
+            safe="",
+        )
+        separator = "&" if "?" in pg_url else "?"
+        insert_postgres(f"{pg_url}{separator}options={forced_opts}", mini_fixture, 2000)
+
+        with psycopg.connect(schema_dsn) as conn:
+            next_scope_id = conn.execute(
+                "INSERT INTO turn_scopes (principal) VALUES ('p2') RETURNING id"
+            ).fetchone()[0]
+            first_empty_id = conn.execute(
+                "INSERT INTO empty_serial (label) VALUES ('first') RETURNING id"
+            ).fetchone()[0]
+            next_identity_id = conn.execute(
+                "INSERT INTO identity_items (label) VALUES ('i2') RETURNING id"
+            ).fetchone()[0]
+            next_event_seq = conn.execute("SELECT nextval('observation_event_sequence')").fetchone()[0]
+            assert next_scope_id == 43
+            assert first_empty_id == 1
+            assert next_identity_id == 10
+            assert next_event_seq == 8
+    finally:
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

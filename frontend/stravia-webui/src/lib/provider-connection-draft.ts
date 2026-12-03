@@ -17,12 +17,12 @@ export interface ProviderConnectionDraftFields {
   name: string
   baseUrl: string
   protocol: string
-  useProxy: boolean
+  proxyMode: string
   values: Record<string, unknown>
 }
 
 export function emptyProviderConnectionDraft(): ProviderConnectionDraftFields {
-  return { name: '', baseUrl: '', protocol: '', useProxy: false, values: {} }
+  return { name: '', baseUrl: '', protocol: '', proxyMode: 'system', values: {} }
 }
 
 /** 条件读取当前协议而不写入 vendor_options；隐藏父字段同时隐藏其依赖字段。 */
@@ -63,7 +63,7 @@ export interface ProviderConnectionSubmission {
   name: string
   baseUrl: string
   protocol?: string
-  useProxy: boolean
+  proxyMode: string
   options: Record<string, unknown>
   credentials: Record<string, unknown>
   /** 当前 OAuth session（如有）；create 路径据此选择 createOAuth。 */
@@ -90,7 +90,7 @@ export interface ProviderConnectionOAuthHandle {
   cancel(): Promise<void>
   /** 已写入成功：丢弃本地 session 状态，不再上报/取消。 */
   consume(): void
-  updateProxy(useProxy: boolean): Promise<void>
+  updateProxy(proxyMode: string): Promise<void>
 }
 
 /** UI 结果通知。两个回调被调用时提交锁均已释放，视图可安全 goto / 关闭 Sheet。 */
@@ -159,7 +159,7 @@ function preservedOptions(target: ProviderConnectionDraftTarget): Record<string,
 
 /**
  * Provider 连接草稿的编排状态机：草稿有效性、preview 代际与失效、
- * 提交互斥与 preview → write → bind 时序、OAuth session 协调与 ready 自动提交、
+ * 提交互斥与 preview → write → bind 时序、OAuth session 协调与手动提交、
  * 部分成功判定都收敛在这里。视图只负责 DOM、弹窗、toast 与导航封闭。
  * 竞态用内部 epoch 计数；调用方不可见版本号。
  */
@@ -245,7 +245,7 @@ export class ProviderConnectionDraftController {
   connectionCheckInput(target: ProviderConnectionDraftTarget): ProviderConnectionCheckInput {
     return {
       configuration: this.#previewInput(target),
-      use_proxy: this.#fields.useProxy,
+      proxy_mode: this.#fields.proxyMode,
       ...(this.#oauthReady && this.#oauthSessionId ? { authorization_id: this.#oauthSessionId } : {}),
     }
   }
@@ -271,22 +271,21 @@ export class ProviderConnectionDraftController {
   }
 
   /** 代理切换：preview 失效；ready session 不能换代理直接丢弃，其余交给子组件 updateProxy。 */
-  useProxyChanged(): void {
+  proxyModeChanged(): void {
     if (this.#disposed) return
     this.#invalidate()
     if (this.#oauthReady) {
       this.#oauthSessionId = undefined
       this.#oauthReady = false
     }
-    void this.#deps.oauth.updateProxy(this.#fields.useProxy)
+    void this.#deps.oauth.updateProxy(this.#fields.proxyMode)
     this.#deps.onSnapshot?.(this.snapshot)
   }
 
   /**
-   * OAuth 子组件上报 session 状态。相同 (sessionId, ready) 上报直接忽略：
-   * 一次 ready 只自动提交一次，partial/failed 后的重复上报不得再次写入。
-   * 非提交期：更新会话、使 preview 失效，session ready 触发一次自动提交。
-   * 提交中：只记录最新 session（write/bind 读取当前值），不触发失效或二次提交。
+   * OAuth 子组件上报 session 状态。相同 (sessionId, ready) 上报直接忽略。
+   * 非提交期：更新会话、使 preview 失效，但不自动提交——由用户显式点击「连接」/「保存连接」保存。
+   * 提交中：只记录最新 session（write/bind 读取当前值），不触发失效。
    */
   oauthStateChanged(sessionId: string | undefined, ready: boolean): void {
     if (this.#disposed) return
@@ -299,7 +298,6 @@ export class ProviderConnectionDraftController {
     }
     this.#invalidate()
     this.#deps.onSnapshot?.(this.snapshot)
-    if (sessionId && ready) void this.submit()
   }
 
   /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）并重置连接状态；可整体替换草稿。 */
@@ -314,7 +312,7 @@ export class ProviderConnectionDraftController {
       this.#fields.name = fields.name
       this.#fields.baseUrl = fields.baseUrl
       this.#fields.protocol = fields.protocol
-      this.#fields.useProxy = fields.useProxy
+      this.#fields.proxyMode = fields.proxyMode
       this.#fields.values = fields.values
     }
     this.#deps.onSnapshot?.(this.snapshot)
@@ -402,7 +400,7 @@ export class ProviderConnectionDraftController {
       name: this.#fields.name.trim(),
       baseUrl,
       protocol: this.#fields.protocol || target.channel.protocol || undefined,
-      useProxy: this.#fields.useProxy,
+      proxyMode: this.#fields.proxyMode,
       options: providerConfigValues(
         this.#fields.values,
         target.descriptor.config_fields,

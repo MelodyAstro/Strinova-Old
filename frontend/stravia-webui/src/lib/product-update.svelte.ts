@@ -6,7 +6,9 @@ import type {
   DesktopUpdateBridge,
   ProductUpdateCoordinatorSnapshot,
   ProductUpdateViewState,
+  ReleaseNotesDialogTarget,
   UpdateApi,
+  UpdateChannel,
   UpdateCheckStatus,
   UpdateStatus,
 } from '#lib/product-update.js'
@@ -16,14 +18,24 @@ export type {
   DesktopUpdateBridge,
   DesktopUpdateProgress,
   DesktopUpdateSnapshot,
+  LocalizedReleaseNotes,
   ProductUpdatePhase,
   ProductUpdateViewState,
+  ReleaseNotesDialogTarget,
+  ReleaseNotesEntry,
   UpdateApi,
+  UpdateChannel,
   UpdateCheckStatus,
   UpdateFailure,
+  UpdateReleaseNotes,
   UpdateStatus,
 } from '#lib/product-update.js'
-export { createDesktopUpdateBridge } from '#lib/product-update.js'
+export {
+  createDesktopUpdateBridge,
+  formatVersionLabel,
+  isPrereleaseVersion,
+  selectReleaseNotesLocale,
+} from '#lib/product-update.js'
 
 const initialViewState: ProductUpdateViewState = {
   phase: 'idle',
@@ -39,6 +51,7 @@ export class ProductUpdateCoordinator {
   status = $state.raw<UpdateStatus | null>(null)
   state = $state.raw<ProductUpdateViewState>(initialViewState)
   notification = $state.raw<AvailableUpdate | null>(null)
+  notesDialog = $state.raw<ReleaseNotesDialogTarget | null>(null)
 
   readonly #controller: ProductUpdateController
 
@@ -58,6 +71,14 @@ export class ProductUpdateCoordinator {
 
   manualCheck(): Promise<UpdateCheckStatus> {
     return this.#controller.manualCheck()
+  }
+
+  silentCheck(): Promise<UpdateCheckStatus | null> {
+    return this.#controller.silentCheck()
+  }
+
+  setChannel(channel: UpdateChannel): Promise<UpdateStatus> {
+    return this.#controller.setChannel(channel)
   }
 
   skipAvailableVersion(): Promise<void> {
@@ -92,10 +113,19 @@ export class ProductUpdateCoordinator {
     this.#controller.dismissInstallPrompt()
   }
 
+  openNotesDialog(version: string, releaseUrl: string | null = null): void {
+    this.#controller.openNotesDialog(version, releaseUrl)
+  }
+
+  closeNotesDialog(): void {
+    this.#controller.closeNotesDialog()
+  }
+
   private applySnapshot(snapshot: ProductUpdateCoordinatorSnapshot): void {
     this.status = snapshot.status
     this.state = snapshot.state
     this.notification = snapshot.notification
+    this.notesDialog = snapshot.notesDialog
   }
 }
 

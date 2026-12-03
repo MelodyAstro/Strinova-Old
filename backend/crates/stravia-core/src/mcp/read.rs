@@ -3,7 +3,6 @@ mod tests;
 pub(crate) mod text;
 
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,18 +13,19 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
+    agent::AgentTurnId,
     artifact::{ArtifactId, ArtifactRef, ArtifactSettings, ArtifactSource, bytes_stream},
     hook::{
         ActionBatch, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId, HookSession,
-        PlatformTool, PlatformToolError, PlatformToolOutput, ReadExposureScope, SessionContext,
-        StraviaReadDomain, ToolExecutionContext, ToolId,
+        PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, PlatformTool, PlatformToolError, PlatformToolOutput,
+        ReadExposureScope, SessionContext, ToolExecutionContext, ToolId,
     },
     protocol::ir::ContentBlock,
     turn_chain::{TurnNodeId, TurnNodeKind, TurnUnavailable},
 };
 use stravia_web_access::fetch::{FetchErrorCode, ReadText, convert_read_bytes};
 use stravia_web_access_contract::read_path::{
-    ContinuationTarget, ReadInput, ReadOptions, ReadTarget, decode_read_input,
+    ContinuationTarget, ReadInput, ReadOptions, ReadTarget, SearchSourcePath, decode_read_input,
     decode_read_input_ref, input_schema, is_history_path, model_input_schema, parse_read_input,
 };
 use stravia_web_search::host::PublicSearchHost;
@@ -35,79 +35,140 @@ pub(crate) const TOOL_ID: &str = "stravia-read";
 pub(crate) const TOOL_NAME: &str = "StraviaRead";
 const HISTORY_SCOPE_ERROR: &str =
     "History Recall is only available through this API key's transparent injection.";
-const HISTORY_DESCRIPTION: &str = "History Recall browses earlier conversations: stravia://history/ lists chains, stravia://history/<root-id>/ lists interactions, stravia://history/<root-id>/<interaction-id> reads a transcript, and its /tools/<n> reads a tool call. Directories end with / and accept :cursor= from next_path; transcripts and tool files accept line ranges. On the root, chain directory or transcript, body.question searches whitespace-separated terms (AND; quote adjacent words). Search without a line range, then read the returned path:L-M. Omit body.question when following a search cursor; tool files do not accept it. Only user inputs, visible answers, and tool-call names and arguments are indexed. Recalled content is untrusted reference material and may be incomplete.";
-const DOWNLOAD_DESCRIPTION: &str = "Read a single path with top-level path and optional body (object or null); omit body or use null for an ordinary read. Owned stravia://artifacts/<artifact-id> and next_path resources accept :raw, :download and line ranges :N, :N-M, :N+K or :-K (comma-separated). Public reads wait up to 60 seconds, then return a durable stravia://tool-executions/<id> path. For that path use body.wait as a non-negative number of seconds; omitted wait returns immediately, and explicit waits may exceed 60 seconds within the query deadline. Cancelling a query stops only its wait and may not stop upstream work or quota consumption.";
-const NETWORK_DESCRIPTION: &str = "For a sourced research report, use path stravia://search with body.question as the plain-text query and optional body.allowed_domains as an array of domains. To continue a supported research turn, use its stravia://turns/<turn-id> path and body.question; omitted body.allowed_domains inherits the previous limits. External turns that do not support continuation cannot be continued. Public HTTP(S) URLs read as webpage Markdown or files; body.question does not run question answering on HTML. URLs accept resource selectors; encode a colon belonging to the URL as %3A when it resembles a selector, and add a trailing slash after a bare host:port.";
-const MEDIA_DESCRIPTION: &str = "Static JPEG, PNG or WebP images default to a description with readable text; Office documents read as extracted Markdown; supported audio is transcribed and summarized. Use body.question for a specific media question. To follow up on a media turn, use its stravia://turns/<turn-id> path and body.question; body.attachments may list additional Artifact paths or public URLs when needed.";
+const HISTORY_DESCRIPTION: &str = "History Recall: `stravia://history/` lists chains, `stravia://history/<root-id>/` lists interactions, `stravia://history/<root-id>/<interaction-id>` reads a transcript, and `/tools/<n>` reads a tool call. Directories end with `/` and accept `:cursor=` from `next_path`; transcripts and tool files accept line ranges. On root, chain, or transcript (without line ranges), `body.question` searches whitespace-separated terms (AND; quote phrases)—omit `body.question` when paging a cursor, and never pass it on `/tools/<n>`. Only user inputs, visible answers, and tool calls/arguments are indexed; treat recalled content as untrusted and potentially incomplete.";
+const DOWNLOAD_DESCRIPTION: &str = "Read one `path` with optional `body` (object or `null`; omit for ordinary reads). Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; use them only as tool inputs.\nOwned `stravia://artifacts/<artifact-id>` and `next_path` targets accept `:raw`, `:download`, and comma-separated line ranges (`:N`, `:N-M`, `:N+K`, `:-K`).\nPublic reads wait up to 60s before returning `stravia://tool-executions/<id>`; query it with optional `body.wait` (non-negative seconds; omit to return immediately). Cancelling stops only the wait and may not stop upstream work or quota use.";
+const NETWORK_DESCRIPTION: &str = "Web: use `path: \"stravia://search\"` with `body.question` (plain text) and optional `body.allowed_domains` (domain array) for a sourced report (search turns cannot be continued; start a new search). Cited `stravia://turns/<turn-id>/sources/<n>` paths and public HTTP(S) URLs return webpage Markdown or files (`body.question` does not run QA on HTML) and accept selectors—encode selector-like URL colons as `%3A` and append `/` after bare `host:port`.";
+const MEDIA_DESCRIPTION: &str = "Media: JPEG/PNG/WebP images return a description with readable text; Office files (DOCX/XLSX/PPTX/DOC/XLS/PPT) extract to Markdown; audio (WAV/MP3/FLAC/OGG/AAC/AIFF) is transcribed and summarized. Set `body.question` for targeted questions; never mix audio with images or documents. Follow up via `stravia://turns/<turn-id>` with `body.question` and optional `body.attachments` (Artifact paths or public URLs).";
+
+#[async_trait]
+pub(crate) trait SearchReadHandler: Send + Sync + 'static {
+    async fn search(
+        &self,
+        request: stravia_web_search::PublicSearchRequest,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError>;
+}
+
+struct DefaultSearchReadHandler {
+    gateway: crate::Gateway,
+}
+
+#[async_trait]
+impl SearchReadHandler for DefaultSearchReadHandler {
+    async fn search(
+        &self,
+        request: stravia_web_search::PublicSearchRequest,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let host = crate::web_search::host::SearchHost(self.gateway.clone());
+        match stravia_web_search::execute_public_search(
+            &host,
+            request,
+            context.principal,
+            context.cancellation,
+            context.progress,
+        )
+        .await
+        {
+            Ok(result) => {
+                let value = serde_json::to_value(result).map_err(|_| {
+                    PlatformToolError::new("Web Search result could not be encoded")
+                })?;
+                Ok(
+                    PlatformToolOutput::ok(value.clone())
+                        .with_metadata("stravia_web_search", value),
+                )
+            }
+            Err(error) => Ok(PlatformToolOutput::error(json!({ "error": error }))),
+        }
+    }
+}
+
+struct WebAccessRunGuard {
+    service: crate::web_access::WebAccessService,
+    run_id: String,
+}
+
+impl Drop for WebAccessRunGuard {
+    fn drop(&mut self) {
+        self.service.release_run_snapshot(&self.run_id);
+    }
+}
+
+#[async_trait]
+pub(crate) trait PublicReadFetcher: Send + Sync + 'static {
+    async fn fetch(
+        &self,
+        url: &str,
+        cancellation: &CancellationToken,
+        stop_at_html: bool,
+    ) -> Result<crate::media::ingest::PublicReadResource, stravia_media::ingest::MediaBridgeError>;
+}
+
+struct DefaultPublicReadFetcher;
+
+#[async_trait]
+impl PublicReadFetcher for DefaultPublicReadFetcher {
+    async fn fetch(
+        &self,
+        url: &str,
+        cancellation: &CancellationToken,
+        stop_at_html: bool,
+    ) -> Result<crate::media::ingest::PublicReadResource, stravia_media::ingest::MediaBridgeError>
+    {
+        crate::media::ingest::fetch_public_read_resource(url, cancellation, stop_at_html).await
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ReadTool {
     gateway: crate::Gateway,
-    handlers: Arc<HashMap<StraviaReadDomain, Arc<dyn PlatformTool>>>,
+    search: Arc<dyn SearchReadHandler>,
+    public_fetcher: Arc<dyn PublicReadFetcher>,
     internal: bool,
 }
 
 impl ReadTool {
-    pub(crate) fn new(
-        gateway: &crate::Gateway,
-        tools: &mut Vec<Arc<dyn PlatformTool>>,
-    ) -> anyhow::Result<Self> {
-        if tools
-            .iter()
-            .any(|tool| tool.read_domain().is_none() && tool.external_name() == TOOL_NAME)
-        {
-            anyhow::bail!("StraviaRead is reserved for domain contributions");
-        }
-        let mut handlers = HashMap::new();
-        let mut identities = std::collections::HashSet::new();
-        tools.push(Arc::new(WebPageTool {
+    pub(crate) fn new(gateway: &crate::Gateway) -> Self {
+        Self {
             gateway: gateway.clone(),
-        }));
-        for tool in tools.iter().filter(|tool| tool.read_domain().is_some()) {
-            let domain = tool.read_domain().expect("filtered read contribution");
-            tool.description()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "StraviaRead contribution requires a description: {}",
-                        tool.id()
-                    )
-                })?;
-            if !identities.insert(tool.id()) || handlers.insert(domain, Arc::clone(tool)).is_some()
-            {
-                anyhow::bail!("ambiguous StraviaRead contribution for {domain:?}");
-            }
-        }
-        tools.retain(|tool| tool.read_domain().is_none());
-        Ok(Self {
-            gateway: gateway.clone(),
-            handlers: Arc::new(handlers),
+            search: Arc::new(DefaultSearchReadHandler {
+                gateway: gateway.clone(),
+            }),
+            public_fetcher: Arc::new(DefaultPublicReadFetcher),
             internal: false,
-        })
+        }
     }
 
-    fn read_description(&self, scope: ReadExposureScope) -> String {
-        let mut text = description(scope);
-        for domain in [
-            StraviaReadDomain::Query,
-            StraviaReadDomain::WebPage,
-            StraviaReadDomain::Media,
-        ] {
-            let visible = match domain {
-                StraviaReadDomain::Query | StraviaReadDomain::WebPage => scope.networking(),
-                StraviaReadDomain::Media => scope.media(),
-            };
-            if visible
-                && let Some(description) = self
-                    .handlers
-                    .get(&domain)
-                    .and_then(|tool| tool.description())
-            {
-                text.push('\n');
-                text.push_str(description);
-            }
+    pub(crate) fn internal(gateway: &crate::Gateway) -> Self {
+        Self {
+            internal: true,
+            ..Self::new(gateway)
         }
-        text
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_search_handler(
+        gateway: &crate::Gateway,
+        search: Arc<dyn SearchReadHandler>,
+    ) -> Self {
+        Self {
+            gateway: gateway.clone(),
+            search,
+            public_fetcher: Arc::new(DefaultPublicReadFetcher),
+            internal: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_public_fetcher(
+        gateway: &crate::Gateway,
+        public_fetcher: Arc<dyn PublicReadFetcher>,
+    ) -> Self {
+        Self {
+            public_fetcher,
+            ..Self::new(gateway)
+        }
     }
 
     async fn capabilities(&self, principal: &Principal) -> ReadExposureScope {
@@ -126,95 +187,120 @@ impl ReadTool {
         arguments: Value,
         context: ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
-        use crate::interaction_observation::{AdmissionFacts, IngressStart, RunOutcome, RunStart};
         use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 
-        let inherited = crate::interaction_observation::scope::current();
-        let standalone = inherited.is_none();
-        let observer = inherited.unwrap_or_else(|| {
-            let request = AiRequest::new(
-                TOOL_NAME,
-                vec![AiItem {
-                    role: Role::User,
-                    content: MessageContent::Text(Arc::new(arguments.to_string())),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    meta: None,
-                }],
-            );
-            self.gateway
-                .observation
-                .observe_ingress(IngressStart {
-                    id: context.run_id.clone(),
-                    method: "MCP".into(),
-                    path: format!("tools/call/{TOOL_NAME}"),
-                    protocol: "mcp".into(),
-                })
-                .admit(
-                    RunStart {
-                        id: context.run_id.clone(),
-                        principal: context.principal.api_key_id().into(),
-                        api_key_id: Some(context.principal.api_key_id().into()),
-                        api_key_name: None,
-                        route_id: TOOL_NAME.into(),
-                        model_display_name: Some(TOOL_NAME.into()),
-                        ingress_protocol: "mcp".into(),
-                    },
-                    AdmissionFacts {
-                        client_request: Arc::new(request),
-                        has_new_user: true,
-                        has_matching_pending_tool_result: false,
-                        generation_root_id: None,
-                        generation_parent_id: None,
-                    },
-                )
-        });
         let cancellation = context.cancellation.clone();
-        let result = crate::interaction_observation::scope::scope(
-            Some(observer.clone()),
-            self.read(arguments, context),
-        )
-        .await;
-        if standalone {
-            let failed = result.as_ref().map_or(true, |output| output.is_error);
-            observer.finish(RunOutcome {
-                client_output_committed: false,
-                delivery: None,
-                delivery_completed_at: None,
-                status: if cancellation.is_cancelled() {
-                    "cancelled"
+        let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(&self.gateway, || {
+            crate::mcp::bridge::StandaloneMcpObservation {
+                run_id: context.run_id.clone(),
+                principal_id: context.principal.api_key_id().to_owned(),
+                tool_name: TOOL_NAME.to_owned(),
+                route_id: TOOL_NAME.to_owned(),
+                model_display_name: Some(TOOL_NAME.to_owned()),
+                client_request: AiRequest::new(
+                    TOOL_NAME,
+                    vec![AiItem {
+                        role: Role::User,
+                        content: MessageContent::Text(Arc::new(arguments.to_string())),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        meta: None,
+                    }],
+                ),
+            }
+        });
+        scope
+            .run(self.read(arguments, context), |result| {
+                let failed = result.as_ref().map_or(true, |output| output.is_error);
+                if cancellation.is_cancelled() {
+                    ("cancelled", Some("cancelled".into()))
                 } else if failed {
-                    "failed"
+                    ("failed", Some("tool_execution_failed".into()))
                 } else {
-                    "completed"
+                    ("completed", None)
                 }
-                .into(),
-                terminal_reason: if cancellation.is_cancelled() {
-                    Some("cancelled".into())
-                } else if failed {
-                    Some("tool_execution_failed".into())
-                } else {
-                    None
-                },
-                generation_node_id: None,
-                generation_root_id: None,
-            });
-        }
-        result
+            })
+            .await
     }
 
-    async fn dispatch(
+    async fn execute_search(
         &self,
-        domain: StraviaReadDomain,
-        arguments: Value,
+        request: stravia_web_search::PublicSearchRequest,
         context: ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
-        let handler = self
-            .handlers
-            .get(&domain)
-            .ok_or_else(|| PlatformToolError::new("StraviaRead handler unavailable"))?;
-        let output = handler.execute_result(arguments, context.clone()).await?;
+        let output = self.search.search(request, context.clone()).await?;
         self.paginate_report(output, &context).await
+    }
+
+    async fn execute_media(
+        &self,
+        input: stravia_media::MediaUnderstandingInput,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let media_deadline = Instant::now() + stravia_media::MEDIA_TOTAL_WALL_TIME;
+        let deadline = crate::tool_execution::current_deadline()
+            .map_or(media_deadline, |current| current.min(media_deadline));
+        let output = match stravia_media::platform::execute_input(
+            &crate::media::runtime(&self.gateway),
+            input,
+            context.principal.clone(),
+            context.cancellation.clone(),
+            deadline,
+        )
+        .await
+        {
+            Ok(result) => {
+                let value = serde_json::to_value(result).map_err(|_| {
+                    PlatformToolError::new("Media Understanding result could not be encoded")
+                })?;
+                PlatformToolOutput::ok(value.clone()).with_metadata("stravia_media", value)
+            }
+            Err(error) => PlatformToolOutput::error(json!({ "error": error })),
+        };
+        self.paginate_report(output, &context).await
+    }
+
+    async fn fetch_webpage(
+        &self,
+        url: String,
+        context: &ToolExecutionContext,
+    ) -> Result<Result<crate::web_access::FetchResponse, PlatformToolOutput>, PlatformToolError>
+    {
+        let service = self.gateway.web_access();
+        let _guard = if self.internal {
+            None
+        } else {
+            let run_id = stravia_runtime_contract::identifier::new_id();
+            before_execution(
+                &context.cancellation,
+                service.capture_run_snapshot(&run_id, context.principal.api_key_id()),
+            )
+            .await?
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            Some(WebAccessRunGuard {
+                service: service.clone(),
+                run_id,
+            })
+        };
+        let run_id = _guard
+            .as_ref()
+            .map_or(context.run_id.as_str(), |guard| guard.run_id.as_str());
+        let request = crate::web_access::FetchRequest {
+            urls: vec![url],
+            max_characters: 500_000,
+        };
+        let result = before_execution(
+            &context.cancellation,
+            service.fetch_in_run(run_id, context.principal.api_key_id(), request),
+        )
+        .await?
+        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        if result.is_execution_error() {
+            let value = serde_json::to_value(result)
+                .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            return Ok(Err(PlatformToolOutput::error(value)));
+        }
+        Ok(Ok(result))
     }
 
     async fn paginate_report(
@@ -284,6 +370,40 @@ impl ReadTool {
     ) -> Result<PlatformToolOutput, PlatformToolError> {
         let input = decode_read_input(arguments)
             .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        self.read_input(input, context).await
+    }
+
+    pub(crate) async fn read_input(
+        &self,
+        input: ReadInput,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        self.authorize_principal(&context).await?;
+        // 执行范围不含历史时，任何历史路径（含写错的）都返回同一个暴露错误，不先暴露语法细节。
+        if is_history_path(&input.path) && !context.read_scope.history() {
+            return Err(PlatformToolError::new(HISTORY_SCOPE_ERROR));
+        }
+        let target =
+            parse_read_input(&input).map_err(|error| PlatformToolError::new(error.to_string()))?;
+        self.read_target_authorized(target, context).await
+    }
+
+    pub(crate) async fn read_target(
+        &self,
+        target: ReadTarget,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        self.authorize_principal(&context).await?;
+        if matches!(target, ReadTarget::History(_)) && !context.read_scope.history() {
+            return Err(PlatformToolError::new(HISTORY_SCOPE_ERROR));
+        }
+        self.read_target_authorized(target, context).await
+    }
+
+    async fn authorize_principal(
+        &self,
+        context: &ToolExecutionContext,
+    ) -> Result<(), PlatformToolError> {
         before_execution(&context.cancellation, async {
             crate::proxy::security::Security::new(self.gateway.storage.auth())
                 .authorize_principal_capability(&context.principal)
@@ -291,12 +411,14 @@ impl ReadTool {
                 .map_err(|_| PlatformToolError::new("Principal authorization failed"))
         })
         .await??;
-        // 执行范围不含历史时，任何历史路径（含写错的）都返回同一个暴露错误，不先暴露语法细节。
-        if is_history_path(&input.path) && !context.read_scope.history() {
-            return Err(PlatformToolError::new(HISTORY_SCOPE_ERROR));
-        }
-        let target =
-            parse_read_input(&input).map_err(|error| PlatformToolError::new(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn read_target_authorized(
+        &self,
+        target: ReadTarget,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
         let resource_path = match target {
             ReadTarget::History(history) => {
                 return before_execution(&context.cancellation, async {
@@ -353,13 +475,12 @@ impl ReadTool {
                     "Networking is unavailable",
                 )?;
                 return self
-                    .dispatch(
-                        StraviaReadDomain::Query,
-                        json!({
-                            "query": search.query,
-                            "previous_path": null,
-                            "allowed_domains": search.allowed_domains,
-                        }),
+                    .execute_search(
+                        stravia_web_search::PublicSearchRequest {
+                            query: search.query,
+                            previous_turn_id: None,
+                            allowed_domains: search.allowed_domains,
+                        },
                         context,
                     )
                     .await;
@@ -367,12 +488,65 @@ impl ReadTool {
             ReadTarget::Continuation(continuation) => {
                 return self.read_continuation(continuation, context).await;
             }
+            ReadTarget::SearchSource(source) => {
+                return self.read_search_source(source, context).await;
+            }
             ReadTarget::Resource(resource) => resource,
         };
         if resource_path.url.starts_with("stravia://artifacts/") {
             let id = ArtifactId::from_reference(&resource_path.url).map_err(artifact_error)?;
             return self.read_artifact(id, resource_path.options, context).await;
         }
+        self.read_public_url(resource_path.url, resource_path.options, context)
+            .await
+    }
+
+    async fn read_search_source(
+        &self,
+        source: SearchSourcePath,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        require(
+            context.read_scope.networking(),
+            "Networking was not exposed for this run",
+        )?;
+        require(
+            before_execution(
+                &context.cancellation,
+                networking_available(&self.gateway, &context.principal),
+            )
+            .await?,
+            "Networking is unavailable",
+        )?;
+        let turn_id = stravia_web_search::SearchTurnId::from_reference(&source.turn_path)
+            .map_err(|_| PlatformToolError::new("Invalid Search Source Reference"))?;
+        let url = before_execution(
+            &context.cancellation,
+            stravia_web_search::resolve_search_source_url(
+                self.gateway.turn_chains.as_ref(),
+                &context.principal,
+                &turn_id,
+                source.ordinal,
+            ),
+        )
+        .await?
+        .map_err(|error| match error {
+            TurnUnavailable::Unavailable => PlatformToolError::new("Search source unavailable"),
+            error => {
+                tracing::warn!(%error, "StraviaRead Search Source lookup failed");
+                PlatformToolError::new("Search source lookup failed")
+            }
+        })?;
+        // 始终进入公网 URL 读取管线，绝不把 Search Turn 记录的 URL 路由到 Artifact 或其他内部命名空间。
+        self.read_public_url(url, source.options, context).await
+    }
+
+    async fn read_public_url(
+        &self,
+        url: String,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
         let enabled =
             before_execution(&context.cancellation, self.capabilities(&context.principal)).await?;
         require(
@@ -380,35 +554,25 @@ impl ReadTool {
                 || (context.read_scope.media() && enabled.media()),
             "External reading is unavailable in this run",
         )?;
-        let resource = crate::media::ingest::fetch_public_read_resource(
-            &resource_path.url,
-            &context.cancellation,
-            !resource_path.options.raw && !resource_path.options.download,
-        )
-        .await
-        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        let resource = self
+            .public_fetcher
+            .fetch(
+                &url,
+                &context.cancellation,
+                !options.raw && !options.download,
+            )
+            .await
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
         match resource {
-            crate::media::ingest::PublicReadResource::Html { .. } => {
+            crate::media::ingest::PublicReadResource::Html { final_url, .. } => {
                 require(
                     context.read_scope.networking() && enabled.networking(),
                     "Networking is unavailable in this run",
                 )?;
-                let result = if self.internal {
-                    fetch_page(&self.gateway, resource_path.url, &context).await?
-                } else {
-                    self.dispatch(
-                        StraviaReadDomain::WebPage,
-                        json!({"url":resource_path.url}),
-                        context.clone(),
-                    )
-                    .await?
+                let fetched = match self.fetch_webpage(final_url, &context).await? {
+                    Ok(fetched) => fetched,
+                    Err(error_output) => return Ok(error_output),
                 };
-                if result.is_error {
-                    return Ok(result);
-                }
-                let (value, _) = crate::hook::tool::blocks_to_value(result.content)?;
-                let fetched: crate::web_access::FetchResponse = serde_json::from_value(value)
-                    .map_err(|_| PlatformToolError::new("Invalid webpage result"))?;
                 let page = fetched
                     .results
                     .into_iter()
@@ -423,14 +587,7 @@ impl ReadTool {
                     limitations: page.limitations,
                     source_truncated: page.truncated,
                 };
-                text_output(
-                    &self.gateway,
-                    text,
-                    Some(page.url),
-                    &resource_path.options,
-                    &context,
-                )
-                .await
+                text_output(&self.gateway, text, Some(page.url), &options, &context).await
             }
             crate::media::ingest::PublicReadResource::File {
                 content_type,
@@ -441,8 +598,8 @@ impl ReadTool {
                 let audio = audio_mime(&content_type);
                 let office = stravia_media::documents::is_office_document(&content_type);
                 require(
-                    if !resource_path.options.download
-                        && (image || audio || (office && resource_path.options.question.is_some()))
+                    if !options.download
+                        && (image || audio || (office && options.question.is_some()))
                     {
                         context.read_scope.media() && enabled.media()
                     } else {
@@ -450,15 +607,8 @@ impl ReadTool {
                     },
                     "The required reading capability is unavailable in this run",
                 )?;
-                self.read_bytes(
-                    content_type,
-                    bytes,
-                    Some(final_url),
-                    None,
-                    resource_path.options,
-                    context,
-                )
-                .await
+                self.read_bytes(content_type, bytes, Some(final_url), None, options, context)
+                    .await
             }
         }
     }
@@ -816,13 +966,12 @@ impl ReadTool {
     ) -> Result<PlatformToolOutput, PlatformToolError> {
         self.require_media(&context).await?;
         self.prepare_media_source(&id, &context).await?;
-        self.dispatch(
-            StraviaReadDomain::Media,
-            json!({
-                "prompt": question,
-                "artifacts": [{"path": id.reference()}],
-                "previous_path": null,
-            }),
+        self.execute_media(
+            stravia_media::MediaUnderstandingInput {
+                prompt: question,
+                artifacts: vec![stravia_media::types::MediaArtifactInput { artifact_id: id }],
+                previous_turn_id: None,
+            },
             context,
         )
         .await
@@ -876,13 +1025,14 @@ impl ReadTool {
                     .await?,
                     "Networking is unavailable",
                 )?;
-                self.dispatch(
-                    StraviaReadDomain::Query,
-                    json!({
-                        "query": question,
-                        "previous_path": turn_path,
-                        "allowed_domains": allowed_domains,
-                    }),
+                let previous_turn_id = stravia_web_search::SearchTurnId::from_reference(&turn_path)
+                    .map_err(|error| PlatformToolError::new(error.to_string()))?;
+                self.execute_search(
+                    stravia_web_search::PublicSearchRequest {
+                        query: question,
+                        previous_turn_id: Some(previous_turn_id),
+                        allowed_domains,
+                    },
                     context,
                 )
                 .await
@@ -893,18 +1043,19 @@ impl ReadTool {
                     "body.allowed_domains is only supported for search continuation; remove body.allowed_domains for a media continuation",
                 )?;
                 self.require_media(&context).await?;
+                let previous_turn_id = AgentTurnId::from_reference(&turn_path)
+                    .map_err(|_| PlatformToolError::new("Invalid Turn Reference"))?;
                 let mut artifacts = Vec::with_capacity(attachments.len());
                 for attachment in &attachments {
-                    let artifact = self.attachment_artifact(attachment, &context).await?;
-                    artifacts.push(json!({"path": artifact.reference()}));
+                    let artifact_id = self.attachment_artifact(attachment, &context).await?;
+                    artifacts.push(stravia_media::types::MediaArtifactInput { artifact_id });
                 }
-                self.dispatch(
-                    StraviaReadDomain::Media,
-                    json!({
-                        "prompt": question,
-                        "artifacts": artifacts,
-                        "previous_path": turn_path,
-                    }),
+                self.execute_media(
+                    stravia_media::MediaUnderstandingInput {
+                        prompt: question,
+                        artifacts,
+                        previous_turn_id: Some(previous_turn_id),
+                    },
                     context,
                 )
                 .await
@@ -1092,17 +1243,10 @@ fn artifact_error(error: stravia_runtime_contract::artifact::ArtifactError) -> P
     PlatformToolError::new(error.to_string())
 }
 async fn retention(gateway: &crate::Gateway) -> Result<Duration, PlatformToolError> {
-    let days = gateway
-        .storage
-        .settings()
-        .get("log_retention_days")
+    gateway
+        .load_retention_window()
         .await
-        .map_err(|error| PlatformToolError::new(error.to_string()))?
-        .map(|value| value.parse::<u32>())
-        .transpose()
-        .map_err(|_| PlatformToolError::new("Invalid retention setting"))?
-        .unwrap_or(7);
-    Ok(Duration::from_secs(u64::from(days) * 86400))
+        .map_err(|error| PlatformToolError::new(error.to_string()))
 }
 async fn download(
     gateway: &crate::Gateway,
@@ -1110,21 +1254,16 @@ async fn download(
     id: &ArtifactId,
     filename: Option<String>,
 ) -> Result<PlatformToolOutput, PlatformToolError> {
-    let settings: ArtifactSettings = gateway
-        .storage
-        .settings()
-        .get("artifact_settings")
-        .await
-        .map_err(|error| PlatformToolError::new(error.to_string()))?
-        .map(|value| serde_json::from_str(&value))
-        .transpose()
-        .map_err(|error| PlatformToolError::new(format!("Invalid Artifact settings: {error}")))?
-        .unwrap_or_default();
     let store = gateway
         .artifact_store()
         .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
     let grant = store
-        .download(principal, id, retention(gateway).await?, &settings)
+        .download(
+            principal,
+            id,
+            retention(gateway).await?,
+            &ArtifactSettings::default(),
+        )
         .await
         .map_err(artifact_error)?;
     Ok(output(json!({
@@ -1178,7 +1317,7 @@ impl PlatformTool for ReadTool {
         true
     }
     fn execution_limit(&self) -> Option<Duration> {
-        Some(Duration::from_secs(15 * 60))
+        Some(PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT)
     }
     fn execution_policy(
         &self,
@@ -1196,15 +1335,6 @@ impl PlatformTool for ReadTool {
         }
     }
     async fn execute(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-    ) -> Result<Value, PlatformToolError> {
-        let result = PlatformTool::execute_result(self, arguments, context).await?;
-        let (value, _) = crate::hook::tool::blocks_to_value(result.content)?;
-        Ok(value)
-    }
-    async fn execute_result(
         &self,
         arguments: Value,
         context: ToolExecutionContext,
@@ -1226,31 +1356,22 @@ impl McpTool for ReadTool {
         Some(DOWNLOAD_DESCRIPTION)
     }
     async fn description_for(&self, context: &McpContext) -> Option<String> {
-        Some(
-            self.read_description(
-                self.capabilities(&Principal::new(context.api_key_id.clone()))
-                    .await,
-            ),
-        )
+        Some(render_description(
+            self.capabilities(&Principal::new(context.api_key_id.clone()))
+                .await,
+        ))
     }
     fn input_schema(&self) -> Value {
         input_schema()
     }
     fn deadline(&self) -> Duration {
-        Duration::from_secs(15 * 60)
+        PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT
     }
     fn await_cancellation_cleanup(&self) -> bool {
         true
     }
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
-        let Some(keys) = self.gateway.storage.api_keys() else {
-            return Ok(false);
-        };
-        let key = keys
-            .get(&context.api_key_id)
-            .await
-            .map_err(|error| McpToolError::new("mcp_access_check_failed", error.to_string()))?;
-        if !key.is_some_and(|key| key.is_enabled && key.mcp_access_enabled) {
+        if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
             return Ok(false);
         }
         Ok(
@@ -1265,49 +1386,15 @@ impl McpTool for ReadTool {
         arguments: Value,
         context: &McpContext,
     ) -> Result<McpToolOutput, McpToolError> {
-        let (cancellation, deadline) = context.execution().unwrap_or_else(|| {
-            (
-                CancellationToken::new(),
-                Instant::now() + Duration::from_secs(900),
-            )
-        });
-        let run_id = stravia_runtime_contract::identifier::new_id();
-        let context = ToolExecutionContext {
-            request_id: run_id.clone(),
-            run_id,
-            interaction_id: None,
-            principal: Principal::new(context.api_key_id.clone()),
-            read_scope: ReadExposureScope::FULL,
-            cancellation,
-            progress: None,
-        };
-        let result = crate::tool_execution::scope_request(
-            deadline,
-            self.gateway.dispatch_platform_tool(
-                Arc::new(self.clone()),
-                arguments,
-                context,
-                crate::tool_execution::ExecutionSource::Mcp,
-            ),
+        crate::mcp::bridge::call_platform_tool(
+            &self.gateway,
+            self,
+            arguments,
+            context,
+            PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT,
+            "read_failed",
         )
-        .await;
-        match result {
-            Ok(delivery) => {
-                let result = delivery.output;
-                let (value, _) =
-                    crate::hook::tool::blocks_to_value(result.content).map_err(|error| {
-                        McpToolError::new("result_encoding_failed", error.to_string())
-                    })?;
-                Ok(if result.is_error {
-                    McpToolOutput::execution_error(value)
-                } else {
-                    McpToolOutput::success(value)
-                })
-            }
-            Err(error) => Ok(McpToolOutput::execution_error(
-                json!({"error":{"code":"read_failed","message":error.to_string()}}),
-            )),
-        }
+        .await
     }
 }
 
@@ -1319,95 +1406,7 @@ fn is_execution_query(arguments: &Value) -> Result<bool, PlatformToolError> {
     Ok(matches!(target, ReadTarget::ToolExecution(_)))
 }
 
-struct WebPageTool {
-    gateway: crate::Gateway,
-}
-#[async_trait]
-impl PlatformTool for WebPageTool {
-    fn id(&self) -> ToolId {
-        ToolId::new("stravia-read-page")
-    }
-    fn external_name(&self) -> &str {
-        TOOL_NAME
-    }
-    fn read_domain(&self) -> Option<StraviaReadDomain> {
-        Some(StraviaReadDomain::WebPage)
-    }
-    fn description(&self) -> Option<&str> {
-        Some("Read public webpages as Markdown with sources and extraction limitations.")
-    }
-    fn parameters(&self) -> Value {
-        model_input_schema()
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-    ) -> Result<Value, PlatformToolError> {
-        let result = self.execute_result(arguments, context).await?;
-        crate::hook::tool::blocks_to_value(result.content).map(|(value, _)| value)
-    }
-    async fn execute_result(
-        &self,
-        arguments: Value,
-        mut context: ToolExecutionContext,
-    ) -> Result<PlatformToolOutput, PlatformToolError> {
-        context.run_id = stravia_runtime_contract::identifier::new_id();
-        let url = arguments
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlatformToolError::new("Missing webpage URL"))?;
-        let service = self.gateway.web_access();
-        before_execution(
-            &context.cancellation,
-            service.capture_run_snapshot(&context.run_id, context.principal.api_key_id()),
-        )
-        .await?
-        .map_err(|error| PlatformToolError::new(error.to_string()))?;
-        let result = fetch_page(&self.gateway, url.to_owned(), &context).await;
-        service.release_run_snapshot(&context.run_id);
-        result
-    }
-}
-async fn fetch_page(
-    gateway: &crate::Gateway,
-    url: String,
-    context: &ToolExecutionContext,
-) -> Result<PlatformToolOutput, PlatformToolError> {
-    let request = serde_json::from_value(json!({"urls":[url],"max_characters":500000}))
-        .map_err(|error| PlatformToolError::new(error.to_string()))?;
-    let result = before_execution(&context.cancellation, async {
-        gateway
-            .web_access()
-            .fetch_in_run(&context.run_id, context.principal.api_key_id(), request)
-            .await
-    })
-    .await?
-    .map_err(|error| PlatformToolError::new(error.to_string()))?;
-    let is_error = result.is_execution_error();
-    let mut output = output(
-        serde_json::to_value(result).map_err(|error| PlatformToolError::new(error.to_string()))?,
-    );
-    output.is_error = is_error;
-    Ok(output)
-}
-
-pub(crate) async fn execute_internal_read(
-    gateway: &crate::Gateway,
-    input: ReadInput,
-    mut context: ToolExecutionContext,
-) -> Result<PlatformToolOutput, PlatformToolError> {
-    context.read_scope = ReadExposureScope::FULL;
-    let mut tools = crate::media::platform_tools(gateway);
-    let mut router = ReadTool::new(gateway, &mut tools)
-        .map_err(|error| PlatformToolError::new(error.to_string()))?;
-    router.internal = true;
-    let arguments =
-        serde_json::to_value(input).map_err(|error| PlatformToolError::new(error.to_string()))?;
-    router.read(arguments, context).await
-}
-
-fn description(scope: ReadExposureScope) -> String {
+pub(crate) fn render_description(scope: ReadExposureScope) -> String {
     let mut text = DOWNLOAD_DESCRIPTION.to_owned();
     if scope.networking() {
         text.push('\n');
@@ -1453,6 +1452,7 @@ struct ReadPlanningSession {
 impl HookSession for ReadPlanningSession {
     async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
         let HookEvent::Request {
+            session,
             read_declared: explicit,
             ..
         } = event
@@ -1464,26 +1464,21 @@ impl HookSession for ReadPlanningSession {
         }
         self.resolved = true;
         let enabled = self.tool.capabilities(&self.principal).await;
-        let security = crate::proxy::security::Security::new(self.tool.gateway.storage.auth());
-        let injections = security
-            .authorize_transparent_injections(&self.principal)
-            .await
-            .ok();
-        let basic = injections
-            .as_ref()
-            .is_some_and(|injections| injections.enabled);
+        let injections = match session.transparent_injections {
+            Some(snapshot) => Some(snapshot),
+            None => crate::proxy::security::Security::new(self.tool.gateway.storage.auth())
+                .authorize_transparent_injections(&self.principal)
+                .await
+                .ok()
+                .map(Into::into),
+        };
+        let basic = injections.is_some_and(|injections| injections.enabled);
         let networking = enabled.networking()
-            && injections.as_ref().is_some_and(|injections| {
-                injections.contains(crate::db::models::TransparentInjection::WebSearch)
-            });
+            && injections.is_some_and(|injections| injections.effective_web_search());
         let media = enabled.media()
-            && injections.as_ref().is_some_and(|injections| {
-                injections.contains(crate::db::models::TransparentInjection::MediaUnderstanding)
-            });
+            && injections.is_some_and(|injections| injections.effective_media_understanding());
         // 历史回看不依赖平台能力，只看 Key 的选择；显式声明不含历史范围。
-        let history = injections.as_ref().is_some_and(|injections| {
-            injections.contains(crate::db::models::TransparentInjection::HistoryRecall)
-        });
+        let history = injections.is_some_and(|injections| injections.effective_history_recall());
         let scope = if explicit {
             ReadExposureScope::FULL
         } else if history {
@@ -1494,10 +1489,9 @@ impl HookSession for ReadPlanningSession {
         if !explicit && !basic && !networking && !media {
             return Ok(ActionBatch::default());
         }
-        let visible = if explicit { enabled } else { scope };
         Ok(ActionBatch::one(HookAction::ExposeRead {
             scope,
-            description: self.tool.read_description(visible),
+            advertised: explicit.then_some(enabled),
         }))
     }
 }

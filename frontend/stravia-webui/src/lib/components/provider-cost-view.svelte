@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { snapshot } from '$app/navigation'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import LightbulbIcon from '@lucide/svelte/icons/lightbulb'
 
@@ -22,6 +23,7 @@ import {
   type ProviderCostDraftFields,
 } from '#lib/provider-cost-draft.js'
 import { liveStatsWindow } from '#lib/stats-window.js'
+import { isPlainObject, parseEnum, readViewState, writeViewState } from '#lib/view-state-storage.js'
 import type { NewProviderCostPlan, Provider, ProviderCostPlan, ProviderStats } from '#lib/types.js'
 
 interface Props {
@@ -70,7 +72,43 @@ const suggestion = $derived(
 let dismissed = $state('')
 const visibleSuggestion = $derived(suggestion && JSON.stringify(suggestion) !== dismissed ? suggestion : null)
 
-let windowDays = $state<(typeof windows)[number]['days']>('1')
+const PROVIDER_COST_WINDOW_STATE_KEY = 'stravia:provider-cost:window-v1'
+type WindowDays = (typeof windows)[number]['days']
+const ALLOWED_WINDOW_DAYS = ['1', '7', '30'] as const satisfies readonly WindowDays[]
+
+interface ProviderCostViewSnapshot {
+  providerId: string
+  windowDays: WindowDays
+}
+
+interface ProviderCostWindowState {
+  windowDays: WindowDays
+}
+
+function parseProviderCostWindowState(value: unknown): ProviderCostWindowState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const savedWindowDays = parseEnum(value.windowDays, ALLOWED_WINDOW_DAYS)
+  if (!savedWindowDays) return undefined
+  return { windowDays: savedWindowDays }
+}
+
+const savedWindowState = readViewState(PROVIDER_COST_WINDOW_STATE_KEY, parseProviderCostWindowState)
+let windowDays = $state<WindowDays>(savedWindowState?.windowDays ?? '1')
+
+$effect(() => {
+  writeViewState<ProviderCostWindowState>(PROVIDER_COST_WINDOW_STATE_KEY, { windowDays })
+})
+
+snapshot<ProviderCostViewSnapshot>({
+  id: 'provider-cost-view',
+  capture: () => ({ providerId: provider.id, windowDays }),
+  restore: (value) => {
+    if (!value || value.providerId !== provider.id) return
+    if (windows.some((item) => item.days === value.windowDays)) {
+      windowDays = value.windowDays
+    }
+  },
+})
 const statsQuery = createQuery(() => ({
   queryKey: ['stats-providers', 'provider-cost', provider.id, windowDays],
   queryFn: async (): Promise<ProviderStats | null> => {
@@ -197,8 +235,9 @@ function suggestionPrice(item: CostSuggestion): string {
             {/if}
           </div>
           <div class="ms-auto flex gap-2">
-            <Button variant="ghost" size="sm" onclick={() => (dismissed = JSON.stringify(visibleSuggestion))}
-              >{m.cost_suggestion_dismiss()}</Button>
+            <Button variant="ghost" size="sm" onclick={() => (dismissed = JSON.stringify(visibleSuggestion))}>
+              {m.cost_suggestion_dismiss()}
+            </Button>
             <Button size="sm" onclick={() => adopt(visibleSuggestion)}>
               {visibleSuggestion.kind === 'subscription' && visibleSuggestion.price === null
                 ? m.cost_suggestion_set_subscription()
@@ -275,8 +314,9 @@ function suggestionPrice(item: CostSuggestion): string {
               {historyLabel(item)}
               {#if index === 0}<Badge variant="secondary">{m.cost_plan_current()}</Badge>{/if}
             </span>
-            <time class="font-technical text-xs text-muted-foreground tabular-nums"
-              >{formatLogTime(item.effective_from)}</time>
+            <time class="font-technical text-xs text-muted-foreground tabular-nums">
+              {formatLogTime(item.effective_from)}
+            </time>
           </li>
         {/each}
       </ol>

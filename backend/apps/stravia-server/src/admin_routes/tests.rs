@@ -12,6 +12,7 @@ use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 
 async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
+    stravia_core::test_support::enable_shared_test_cache();
     Gateway::from_storage(
         GatewayConfig {
             data_dir: data_dir.to_path_buf(),
@@ -50,6 +51,7 @@ fn desktop_admin_router(gateway: Gateway, auth: AdminAuth) -> axum::Router {
 }
 
 async fn contents_fixture(directory: &Path) -> anyhow::Result<(Gateway, axum::Router, String)> {
+    stravia_core::test_support::enable_shared_test_cache();
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.to_path_buf(),
         ..Default::default()
@@ -254,6 +256,7 @@ async fn observation_contents_accepts_the_id_cap_and_requires_admin() -> anyhow:
 #[tokio::test]
 async fn performance_export_requires_admin_and_clears_session_after_debug_is_disabled()
 -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     assert!(stravia_core::performance::init_metrics());
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
@@ -446,8 +449,113 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
     assert_eq!(initial.status(), StatusCode::OK);
     let body = to_bytes(initial.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let expected_default_channel = if env!("CARGO_PKG_VERSION")
+        .split('+')
+        .next()
+        .is_some_and(|version| version.contains('-'))
+    {
+        "beta"
+    } else {
+        "release"
+    };
     assert_eq!(json["data"]["check_status"], "idle");
+    assert_eq!(json["data"]["channel"], expected_default_channel);
     assert_eq!(json["data"]["download_supported"], false);
+
+    let channel_changed = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/updates/channel")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"channel":"beta"}"#))?,
+        )
+        .await?;
+    assert_eq!(channel_changed.status(), StatusCode::OK);
+    let body = to_bytes(channel_changed.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["data"]["channel"], "beta");
+    assert_eq!(
+        storage.settings().get("product_update_channel").await?,
+        Some("beta".to_string())
+    );
+    let sources_in_beta = app
+        .clone()
+        .oneshot(Request::get("/api/v1/plugin-sources").body(Body::empty())?)
+        .await?;
+    assert_eq!(sources_in_beta.status(), StatusCode::OK);
+    let body = to_bytes(sources_in_beta.into_body(), usize::MAX).await?;
+    let sources_json: serde_json::Value = serde_json::from_slice(&body)?;
+    let official_source = sources_json["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["official"] == true))
+        .expect("official plugin source should exist");
+    let official_id = official_source["id"].as_str().unwrap().to_string();
+    assert_eq!(official_source["include_prerelease"], true);
+
+    let official_patch_denied = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/v1/plugin-sources/{official_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"include_prerelease":false}"#))?,
+        )
+        .await?;
+    assert_eq!(official_patch_denied.status(), StatusCode::BAD_REQUEST);
+
+    let invalid_channel = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/updates/channel")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"channel":"nightly"}"#))?,
+        )
+        .await?;
+    assert_eq!(invalid_channel.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let direct_setting = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/settings/product_update_channel")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"value":"release"}"#))?,
+        )
+        .await?;
+    let body = to_bytes(direct_setting.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("updates API"))
+    );
+    assert_eq!(
+        storage.settings().get("product_update_channel").await?,
+        Some("beta".to_string())
+    );
+
+    let channel_restored = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/updates/channel")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"channel":"release"}"#))?,
+        )
+        .await?;
+    assert_eq!(channel_restored.status(), StatusCode::OK);
+    let body = to_bytes(channel_restored.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["data"]["channel"], "release");
+    let sources_in_release = app
+        .clone()
+        .oneshot(Request::get("/api/v1/plugin-sources").body(Body::empty())?)
+        .await?;
+    assert_eq!(sources_in_release.status(), StatusCode::OK);
+    let body = to_bytes(sources_in_release.into_body(), usize::MAX).await?;
+    let sources_json: serde_json::Value = serde_json::from_slice(&body)?;
+    let official_source = sources_json["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["official"] == true))
+        .expect("official plugin source should exist");
+    assert_eq!(official_source["include_prerelease"], false);
 
     for mode in ["automatic", "manual"] {
         let checked = app
@@ -587,7 +695,7 @@ async fn automatic_callback_failure_body(locale: &str) -> anyhow::Result<String>
                     "vendor_id": "devin",
                     "channel": "devin",
                     "base_url": "https://server.codeium.com",
-                    "use_proxy": false,
+                    "proxy_mode": "none",
                     "callback_mode": "auto",
                     "locale": locale,
                 }))?))?,
@@ -619,12 +727,10 @@ async fn automatic_callback_accepts_english_and_falls_back_for_an_invalid_locale
     for locale in ["en-US", "zh-TW"] {
         let body = automatic_callback_failure_body(locale).await?;
         assert!(body.contains("<html lang=\"en-US\">"));
-        assert!(body.contains("OAuth could not be completed"));
-        assert!(
-            body.contains(
-                "Authorization failed. Return to Stravia for details and retry guidance."
-            )
-        );
+        assert!(body.contains("Sign-in failed"));
+        assert!(body.contains(
+            "Authorization could not be completed. Return to Stravia for details and try again."
+        ));
     }
     Ok(())
 }
@@ -641,7 +747,7 @@ async fn manual_oauth_init_exposes_the_effective_callback_contract() -> anyhow::
             Request::post("/api/v1/oauth/sessions/init")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"openai-codex","channel":"codex","base_url":"https://chatgpt.com/backend-api/codex","use_proxy":false,"callback_mode":"manual"}"#,
+                    r#"{"vendor_id":"openai-codex","channel":"codex","base_url":"https://chatgpt.com/backend-api/codex","proxy_mode":"none","callback_mode":"manual"}"#,
                 ))?,
         )
         .await?;
@@ -690,7 +796,7 @@ async fn general_provider_endpoint_rejects_oauth_channels_without_a_session() ->
             "fingerprint": fingerprint
         },
         "credential": { "type": "none" },
-        "use_proxy": false
+        "proxy_mode": "none"
     }))?;
     let response = create_unprotected_router(gateway)
         .oneshot(
@@ -728,7 +834,7 @@ async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_se
             adapter_credentials: r#"{"apiKey":"available-secret"}"#.into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     let unavailable = gateway
@@ -747,7 +853,7 @@ async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_se
             adapter_credentials: r#"{"privateToken":"unavailable-secret"}"#.into(),
             vendor_options: r#"{"workspace":"retained"}"#.into(),
             auth_mode: "apikey".into(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     let storage = gateway.storage.clone();
@@ -824,7 +930,7 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
-        use_proxy: false,
+        proxy_mode: "none".into(),
     };
     let stocked = gateway
         .storage
@@ -895,11 +1001,162 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
     };
     assert_eq!(
         inventory(&stocked.id),
-        serde_json::json!({ "total": 6, "available": 3, "in_progress": false, "last_check": null })
+        serde_json::json!({
+            "total": 6,
+            "available": 3,
+            "route_purposes": [],
+            "in_progress": false,
+            "last_check": null
+        })
     );
     assert_eq!(
         inventory(&empty.id),
-        serde_json::json!({ "total": 0, "available": 0, "in_progress": false, "last_check": null })
+        serde_json::json!({
+            "total": 0,
+            "available": 0,
+            "route_purposes": [],
+            "in_progress": false,
+            "last_check": null
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_list_reports_supported_route_purposes_by_available_models_and_channel()
+-> anyhow::Result<()> {
+    use stravia_core::provider_models::{
+        ModelModalities, NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+    };
+
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+    let create_provider = |name: &str, vendor: &str, channel: &str| CreateProviderRecord {
+        name: name.into(),
+        vendor: Some(vendor.into()),
+        protocol: "openai-compatible".into(),
+        base_url: "https://api.example.com/v1".into(),
+        preset_key: Some(vendor.into()),
+        channel: Some(channel.into()),
+        models_source: Some("catalog".into()),
+        static_models: None,
+        api_key: String::new(),
+        adapter_credentials: "{}".into(),
+        vendor_options: "{}".into(),
+        auth_mode: "apikey".into(),
+        proxy_mode: "none".into(),
+    };
+    let inference_only = gateway
+        .storage
+        .providers()
+        .create(create_provider("Devin-like", "openai", "default"))
+        .await?;
+    let search_capable = gateway
+        .storage
+        .providers()
+        .create(create_provider("Antigravity", "antigravity", "oauth"))
+        .await?;
+    let image_only = gateway
+        .storage
+        .providers()
+        .create(create_provider("Image", "openai", "default"))
+        .await?;
+
+    let add_model = |provider_id: &str,
+                     model_id: &str,
+                     selection_policy: ProviderModelSelectionPolicy,
+                     output: Vec<&str>,
+                     capabilities: Option<Vec<&str>>| {
+        let mut metadata = ProviderModelMetadata::bare(model_id);
+        metadata.modalities = Some(ModelModalities {
+            input: vec!["text".into()],
+            output: output.into_iter().map(str::to_owned).collect(),
+        });
+        if let Some(values) = capabilities {
+            metadata
+                .extensions
+                .insert("capabilities".into(), serde_json::json!(values));
+        }
+        NewProviderModelRecord {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            source_kind: ProviderModelSourceKind::Discovered,
+            snapshot_state: SnapshotState::Unregistered,
+            source_metadata: None,
+            metadata_source_provider_id: None,
+            presence: ProviderModelPresence::Present,
+            selection_policy,
+            metadata,
+        }
+    };
+    for record in [
+        // Non-search provider: available text model + disabled image model -> only inference.
+        add_model(
+            &inference_only.id,
+            "chat",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["text"],
+            None,
+        ),
+        add_model(
+            &inference_only.id,
+            "disabled-img",
+            ProviderModelSelectionPolicy::ForceDisabled,
+            vec!["image"],
+            None,
+        ),
+        // Search-capable channel with search-only model -> only web_search.
+        add_model(
+            &search_capable.id,
+            "grounding",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["text"],
+            Some(vec!["search"]),
+        ),
+        // Image-only model -> only image_generation.
+        add_model(
+            &image_only.id,
+            "painter",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["image"],
+            None,
+        ),
+    ] {
+        gateway
+            .storage
+            .provider_models()
+            .create(record, None)
+            .await?;
+    }
+
+    let app = create_unprotected_router(gateway);
+    let response = app
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let providers = json["data"].as_array().expect("provider list");
+    let purposes = |id: &str| {
+        providers
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .expect("provider listed")["model_inventory"]["route_purposes"]
+            .clone()
+    };
+    assert_eq!(
+        purposes(&inference_only.id),
+        serde_json::json!(["inference"])
+    );
+    assert_eq!(
+        purposes(&search_capable.id),
+        serde_json::json!(["web_search"])
+    );
+    assert_eq!(
+        purposes(&image_only.id),
+        serde_json::json!(["image_generation"])
     );
     Ok(())
 }
@@ -916,7 +1173,7 @@ async fn terminal_manual_completion_releases_the_auto_listener() -> anyhow::Resu
             Request::post("/api/v1/oauth/sessions/init")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","use_proxy":false,"callback_mode":"auto"}"#,
+                    r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","proxy_mode":"none","callback_mode":"auto"}"#,
                 ))?,
         )
         .await?;
@@ -973,7 +1230,7 @@ async fn automatic_callback_listener_is_loopback_only_and_returns_safe_html() ->
             Request::post("/api/v1/oauth/sessions/init")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","use_proxy":false,"callback_mode":"auto"}"#,
+                    r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","proxy_mode":"none","callback_mode":"auto"}"#,
                 ))?,
         )
         .await?;
@@ -1014,11 +1271,10 @@ async fn automatic_callback_listener_is_loopback_only_and_returns_safe_html() ->
     assert!(!callback_body.contains("secret-value"));
     assert!(!callback_body.contains(session_id));
     assert!(callback_body.contains("<html lang=\"en-US\">"));
-    assert!(callback_body.contains("OAuth could not be completed"));
-    assert!(
-        callback_body
-            .contains("Authorization failed. Return to Stravia for details and retry guidance.")
-    );
+    assert!(callback_body.contains("Sign-in failed"));
+    assert!(callback_body.contains(
+        "Authorization could not be completed. Return to Stravia for details and try again."
+    ));
 
     let status_response = app
         .oneshot(
@@ -1046,7 +1302,7 @@ async fn automatic_callback_uses_the_requested_simplified_chinese_locale() -> an
                 Request::post("/api/v1/oauth/sessions/init")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","use_proxy":false,"callback_mode":"auto","locale":"zh-CN"}"#,
+                        r#"{"vendor_id":"devin","channel":"devin","base_url":"https://server.codeium.com","proxy_mode":"none","callback_mode":"auto","locale":"zh-CN"}"#,
                     ))?,
             )
             .await?;
@@ -1070,8 +1326,8 @@ async fn automatic_callback_uses_the_requested_simplified_chinese_locale() -> an
     assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
     let callback_body = callback.text().await?;
     assert!(callback_body.contains("<html lang=\"zh-CN\">"));
-    assert!(callback_body.contains("OAuth 无法完成"));
-    assert!(callback_body.contains("授权失败。请返回 Stravia 查看详情和重试指引。"));
+    assert!(callback_body.contains("登录授权失败"));
+    assert!(callback_body.contains("未能完成授权。请返回 Stravia 查看原因并重试。"));
 
     Ok(())
 }
@@ -1086,7 +1342,7 @@ async fn oauth_init_rejects_the_removed_claude_code_channel() -> anyhow::Result<
             Request::post("/api/v1/oauth/sessions/init")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"anthropic","channel":"claude-code","base_url":"https://api.anthropic.com","use_proxy":false,"callback_mode":"auto"}"#,
+                    r#"{"vendor_id":"anthropic","channel":"claude-code","base_url":"https://api.anthropic.com","proxy_mode":"none","callback_mode":"auto"}"#,
                 ))?,
         )
         .await?;
@@ -1113,36 +1369,28 @@ async fn oauth_refresh_token_route_rejects_missing_token_and_unsupported_channel
             Request::post("/api/v1/oauth/sessions/refresh-token")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"kiro","channel":"oauth","base_url":"https://runtime.us-east-1.kiro.dev","use_proxy":false,"refresh_token":"  "}"#,
+                    r#"{"vendor_id":"kiro","channel":"oauth","base_url":"https://runtime.us-east-1.kiro.dev","proxy_mode":"none","refresh_token":"  "}"#,
                 ))?,
         )
         .await?;
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
     let missing_body: serde_json::Value =
         serde_json::from_slice(&to_bytes(missing.into_body(), usize::MAX).await?)?;
-    assert!(
-        missing_body["error"]
-            .as_str()
-            .is_some_and(|message| message.contains("AUTH_REFRESH_TOKEN_REQUIRED"))
-    );
+    assert_eq!(missing_body["code"], "AUTH_REFRESH_TOKEN_REQUIRED");
 
     let unsupported = app
         .oneshot(
             Request::post("/api/v1/oauth/sessions/refresh-token")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"vendor_id":"kiro","channel":"oauth","base_url":"https://runtime.us-east-1.kiro.dev","use_proxy":false,"refresh_token":"rt-kiro"}"#,
+                    r#"{"vendor_id":"kiro","channel":"oauth","base_url":"https://runtime.us-east-1.kiro.dev","proxy_mode":"none","refresh_token":"rt-kiro"}"#,
                 ))?,
         )
         .await?;
     assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
     let unsupported_body: serde_json::Value =
         serde_json::from_slice(&to_bytes(unsupported.into_body(), usize::MAX).await?)?;
-    assert!(
-        unsupported_body["error"]
-            .as_str()
-            .is_some_and(|message| message.contains("AUTH_REFRESH_TOKEN_NOT_SUPPORTED"))
-    );
+    assert_eq!(unsupported_body["code"], "AUTH_REFRESH_TOKEN_NOT_SUPPORTED");
 
     Ok(())
 }
@@ -1251,7 +1499,7 @@ async fn prepare_provider_model_uses_the_post_template_contract() -> anyhow::Res
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     let app = create_unprotected_router(gateway);
@@ -1330,9 +1578,15 @@ async fn web_search_routes_replace_the_legacy_web_research_routes() -> anyhow::R
     assert_eq!(current.status(), StatusCode::OK);
 
     let legacy = app
+        .clone()
         .oneshot(Request::get("/api/v1/web-research/config").body(Body::empty())?)
         .await?;
     assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
+
+    let removed_eligible = app
+        .oneshot(Request::get("/api/v1/web-search/eligible-models").body(Body::empty())?)
+        .await?;
+    assert_eq!(removed_eligible.status(), StatusCode::NOT_FOUND);
 
     Ok(())
 }
@@ -1355,7 +1609,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     let app = create_unprotected_router(gateway);
@@ -1410,6 +1664,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
 
 #[tokio::test]
 async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let data_dir = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -1430,7 +1685,7 @@ async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     gateway
@@ -1463,6 +1718,7 @@ async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -1522,7 +1778,7 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     gateway
@@ -1576,15 +1832,13 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
                 .body(Body::from(serde_json::to_vec(&input)?))?,
         )
         .await?;
-    assert_eq!(mismatch.status(), StatusCode::OK);
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
     let envelope: serde_json::Value =
         serde_json::from_slice(&to_bytes(mismatch.into_body(), usize::MAX).await?)?;
-    let error: serde_json::Value =
-        serde_json::from_str(envelope["error"].as_str().expect("Core error envelope"))?;
-    assert_eq!(error["code"], "ROUTE_PURPOSE_MISMATCH");
-    assert_eq!(error["params"]["provider_id"], provider.id);
-    assert_eq!(error["params"]["model_id"], "vision");
-    assert_eq!(error["params"]["purpose"], "image_generation");
+    assert_eq!(envelope["code"], "ROUTE_PURPOSE_MISMATCH");
+    assert_eq!(envelope["params"]["provider_id"], provider.id);
+    assert_eq!(envelope["params"]["model_id"], "vision");
+    assert_eq!(envelope["params"]["purpose"], "image_generation");
 
     let listed = app
         .clone()
@@ -1654,7 +1908,7 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     gateway
@@ -1891,6 +2145,7 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
 
 #[tokio::test]
 async fn web_provider_kinds_route_requires_admin_auth() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_owned(),
@@ -2501,6 +2756,7 @@ async fn catalog_logo() -> impl axum::response::IntoResponse {
 
 #[tokio::test]
 async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let catalog = FakeCatalog::start().await?;
     let data_dir = tempfile::tempdir()?;
     let gateway = Gateway::from_storage(
@@ -2680,6 +2936,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
 
 #[tokio::test]
 async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_path_buf(),
@@ -2717,6 +2974,7 @@ async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::
 
 #[tokio::test]
 async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_path_buf(),
@@ -2759,6 +3017,192 @@ async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow:
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), live.text())
         .await
         .expect("interaction live SSE must reach EOF")?;
+
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_custom()
+-> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let tokens = auth.login_native().await?;
+    let app = desktop_admin_router(gateway.clone(), auth);
+
+    let admin = gateway.admin();
+    let mut provider_ids = Vec::new();
+    for name in ["Pool 1", "Pool 2"] {
+        let provider = admin
+            .create_provider(stravia_core::db::models::CreateProvider {
+                name: Some(name.into()),
+                source: stravia_core::db::models::ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("anthropic-messages".into()),
+                    base_url: "http://127.0.0.1:9".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: stravia_core::db::models::ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        admin
+            .create_manual_provider_model(
+                &provider.id,
+                "shared-model",
+                stravia_core::provider_models::CreateManualProviderModel {
+                    template_id: None,
+                    metadata: serde_json::json!({
+                        "id": "shared-model",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["none", "medium", "high"]
+                    }),
+                },
+            )
+            .await?;
+        provider_ids.push(provider.id);
+    }
+
+    let hidden_all = [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ]
+    .into_iter()
+    .map(|level| serde_json::json!({ "level": level, "control": { "type": "hidden" }, "source": "overridden" }))
+    .collect::<Vec<_>>();
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model_id": "group-route",
+                        "purpose": "inference",
+                        "targets": [
+                            {
+                                "provider_id": provider_ids[0],
+                                "model": "shared-model",
+                                "enabled": true,
+                                "priority": 0,
+                                "first_token_timeout_ms": 300000,
+                                "config_mode": "shared",
+                                "thinking_level_map": hidden_all,
+                            },
+                            {
+                                "provider_id": provider_ids[1],
+                                "model": "shared-model",
+                                "enabled": true,
+                                "priority": 0,
+                                "first_token_timeout_ms": 60000,
+                                "config_mode": "custom",
+                                "thinking_level_map": hidden_all,
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(create_response.status(), StatusCode::OK);
+
+    let regen_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/group-route/target-groups/thinking-map/regenerate")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "enabled": true,
+                        "priority": 0,
+                        "model": "shared-model",
+                        "include_custom": false
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(regen_response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(regen_response.into_body(), usize::MAX).await?)?;
+    let targets = body["data"]["targets"].as_array().expect("targets array");
+    let shared = targets
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[0])
+        .expect("shared target");
+    let custom = targets
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[1])
+        .expect("custom target");
+    assert_eq!(shared["config_mode"], "shared");
+    assert_eq!(custom["config_mode"], "custom");
+    assert_eq!(
+        shared["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["value"],
+        "high"
+    );
+    assert_eq!(
+        custom["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["type"],
+        "hidden"
+    );
+
+    let reset_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/group-route/target-groups/thinking-map/reset")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "enabled": true,
+                        "priority": 0,
+                        "model": "shared-model",
+                        "level": "high",
+                        "include_custom": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(reset_response.status(), StatusCode::OK);
+    let reset_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(reset_response.into_body(), usize::MAX).await?)?;
+    let custom_after = reset_body["data"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[1])
+        .unwrap();
+    assert_eq!(
+        custom_after["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["value"],
+        "high"
+    );
 
     gateway.shutdown().await;
     Ok(())

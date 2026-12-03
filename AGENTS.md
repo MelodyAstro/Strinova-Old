@@ -31,7 +31,10 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 | 前端 UI 设计、实现、评审 | 根目录 `DESIGN.md` 全文 |
 | 修改已有设计 | `docs/design/` 下相关文档 |
 | 工具链或工作流 | `rust-toolchain.toml`、根 `package.json`、`uv.lock`、`Taskfile.yml`；版本号以它们为准，不复制到本文件 |
-| 数据库 schema、migration、升级钩子或启动数据转换 | 修改或评审前必须读取 [migration-startup skill](.agents/skills/migration-startup/SKILL.md)；schema 变更另见下方「数据库变更」 |
+| CI / Release Actions | 运行在 Forgejo `https://git.stravia.cn`（仓库 `Stravia/StraviaPlatform`，工作流见 `.github/workflows/`）；GitHub `Stravia-AI/StraviaPlatform` 仅作镜像与 Release / GHCR 发布，工作流在 `github.com` 上自动跳过 |
+| Linux 上执行 Windows E2E、交叉编译或 KVM 黄金镜像 | `docs/ci/windows-testing-without-windows.md` |
+| 专属 Vendor 插件与宿主网络边界 | `docs/design/vendor-plugins.md` |
+| 版本发布、签名密钥与更新清单 | `docs/releasing.md` |
 
 ## 约定
 
@@ -48,7 +51,7 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 
 ### README 边界
 
-`README.md` / `README_CN.md` 是用户落地页，帮助判断「这是什么、适不适合我、如何开始」：仅当变化影响用户选择或首次使用路径时才更新（安全、兼容、费用风险提示不得删）；实现细节进 `docs/`，版本变更进 `CHANGELOG.md`，不因功能实现或缺陷修复追加技术细节。两种语言内容一致。
+`README.md` / `README_CN.md` 是用户落地页，帮助判断「这是什么、适不适合我、如何开始」：仅当变化影响用户选择或首次使用路径时才更新（安全、兼容、费用风险提示不得删）；实现细节进 `docs/`，版本更新说明统一发布在 GitHub Releases（由发布流程自动生成双语文本），不因功能实现或缺陷修复追加技术细节。两种语言内容一致。
 
 ## 命令与验证
 
@@ -67,9 +70,10 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 | PostgreSQL 存储 E2E | 设 `DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 后 `task test:e2e:storage:postgres` |
 | 完整后端 E2E 矩阵 | 设 `DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 后 `task test:e2e` |
 | Chromium WebUI E2E | `task test:e2e:web` |
-| Windows 桌面冒烟测试 | `task test:e2e:desktop` |
+| 桌面冒烟测试（Linux / Windows 原生） | `task test:e2e:desktop` |
+| Windows KVM 桌面 E2E（Linux x64 `devenv` / Nix） | `stravia-win-e2e`（或 `nix run .#windows-e2e`）；前置交叉编译产物与参数见 `docs/ci/windows-testing-without-windows.md` |
 
-`DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 必须指向隔离的测试数据库与 Redis，不得使用生产服务。
+`DB_URL`、`STRAVIA_TEST_POSTGRES_URL` 与 `STRAVIA_TEST_REDIS_URL` 必须指向隔离的测试数据库与 Redis，不得使用生产服务。未显式提供测试 PostgreSQL 且处于 `devenv` 环境（存在 `$PGHOST` / `start-postgres`）时，直接使用 `devenv` 提供的 PostgreSQL（如 `postgresql://$USER@localhost/postgres?host=$PGHOST`；未就绪时用 `start-postgres` 启动）运行 PostgreSQL 单元测试、存储 E2E 与 `dump-schema`。
 
 `task test:all` 覆盖全部本地测试面，前置条件为锁定依赖、浏览器、Docker 与本地 `postgres:16`、`redis:8-alpine` 镜像；自动创建并清理仅监听 loopback 的独立容器，不使用调用者的数据库或 Redis。五分钟从启动计到测试与清理完成（含检查与增量构建，冷构建不承诺），超时或任一失败返回非零；不得以跳过测试、缩短产品 TTL、丢弃大输入边界或重试掩盖失败来满足时限。需要生产凭据的 live-upstream、S3 等 opt-in 测试不在其内，须单独满足前置条件。日志与计时在 `target/test-results/all/`。
 

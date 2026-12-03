@@ -136,7 +136,7 @@ API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injectio
 
 | 调用面 | 权限与暴露 |
 | --- | --- |
-| 客户端显式声明 `StraviaRead`、`generate` 或支持的 hosted/native 声明 | 有效 Key 加适用 Gate；不要求对应透明注入项，不追加 History Recall。 |
+| 客户端显式声明 `StraviaRead`、`StraviaGenerate` 或支持的 hosted/native 声明 | 有效 Key 加适用 Gate；不要求对应透明注入项，不追加 History Recall。 |
 | 模型请求透明注入 | Key 总开关、已选项和适用 Gate 决定本次暴露范围；基础 Read 不要求选中高级工具。 |
 | `POST /mcp` | 另要求 `mcp_access_enabled`，高级工具仍检查平台 Gate；不读取透明注入选择，永不提供 History Recall。 |
 | 内部 Agent | 由可信 registry 和不可变 Definition 装配，不继承父模型的透明注入或 MCP 工具集合。 |
@@ -160,12 +160,13 @@ API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injectio
 模型声明使用 `strict: false`，允许声明 `path` 与可空 `body` 均必填；MCP schema 只要求 `path`。
 描述按范围列出可用字段；宽松 schema 不替代运行时校验。
 
-`stravia://search`、`stravia://turns/<id>`、`stravia://artifacts/<id>`、HTTP(S)、`stravia://tool-executions/<id>` 与获授权的 `stravia://history/` 按已知目标路由。
+`stravia://search`、`stravia://turns/<id>`、`stravia://turns/<id>/sources/<n>`、`stravia://artifacts/<id>`、HTTP(S)、`stravia://tool-executions/<id>` 与获授权的 `stravia://history/` 按已知目标路由。
 续接直接用 Turn Reference，先查 Turn kind 再分派；Responses Turn 不是 Read 的续接目标。
+搜索来源路径按当前 Principal 从已提交的 Search Turn 解析出对应来源 URL 并走公网资源读取（支持与公网资源相同的 `:` 选择器，不路由到 Artifact 或内部命名空间）。
 不解析旧 query／fragment 平台选项或裸 ID。
 
 外层 Hook/Platform 和 MCP 装配公开 router；内层 Agent 单独装配同名基础读取 router。
-内层 `stravia://search` 只取基础检索列表，不启动研究 Agent；它拒绝研究续接，不暴露历史范围和公开执行等待。
+内层 `stravia://search` 只取基础检索列表，不启动完整 Web Search；它拒绝续接，不暴露历史范围和公开执行等待。
 网页 URL 共用 Web Access。模型不能选择 registry 或执行层级；
 插件贡献的可判定 Read domain 必须无冲突。
 

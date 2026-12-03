@@ -7,8 +7,9 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 const SQLITE_WAL_CHECKPOINT_BYTES: i64 = 32 * 1024 * 1024;
-/// 16 MiB per-connection SQLite page cache (allocated lazily on read).
-const SQLITE_CACHE_SIZE_KIB: i64 = -16_384;
+/// 8 MiB per-connection SQLite page cache (4 conns <= 32 MiB private max,
+/// backed by 128 MiB shared OS page cache via `mmap_size`).
+const SQLITE_CACHE_SIZE_KIB: i64 = -8_192;
 /// 128 MiB memory-mapped read I/O (OS page cache backed; avoids per-page `pread`).
 const SQLITE_MMAP_SIZE_BYTES: i64 = 128 * 1024 * 1024;
 
@@ -23,10 +24,11 @@ pub async fn init_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .filename(&db_path)
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .busy_timeout(std::time::Duration::from_secs(5));
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .statement_cache_capacity(256);
 
     Ok(SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(4)
         .acquire_time_level(log::LevelFilter::Debug)
         .after_connect(|connection, _| {
             Box::pin(async move {

@@ -178,7 +178,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             })
             .to_string(),
             auth_mode: "oauth".into(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .unwrap();
@@ -216,6 +216,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -233,6 +234,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

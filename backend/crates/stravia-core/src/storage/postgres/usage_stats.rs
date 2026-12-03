@@ -8,8 +8,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct PostgresUsageStatsStore {
     pub(super) pool: Pool<Postgres>,
-    pub(super) last_route_snapshot:
-        Arc<parking_lot::RwLock<Vec<crate::router::TargetSchedulingSnapshot>>>,
+    pub(super) route_snapshot: crate::storage::RouteSnapshotCache,
 }
 
 const BASE_BUCKET_MS: i64 = 900_000;
@@ -116,30 +115,21 @@ fn display_bucket_ms(start: i64, end: i64, requested: i64) -> i64 {
 #[async_trait]
 impl UsageStatsStore for PostgresUsageStatsStore {
     async fn route_scheduling_snapshot(&self) -> RouteSchedulingUsage {
-        let now = chrono::Utc::now().timestamp_millis();
-        let hour_ago = now.saturating_sub(60 * 60 * 1_000);
-        let result =
-            sqlx::query_as::<_, crate::router::TargetSchedulingSnapshot>(ROUTE_SCHEDULING_SQL)
-                .bind(hour_ago)
-                .fetch_all(&self.pool)
-                .await;
-        match result {
-            Ok(targets) => {
-                *self.last_route_snapshot.write() = targets.clone();
-                RouteSchedulingUsage {
-                    targets,
-                    stale: false,
+        self.route_snapshot
+            .get_or_refresh(|| {
+                let now = chrono::Utc::now().timestamp_millis();
+                let hour_ago = now.saturating_sub(60 * 60 * 1_000);
+                let pool = self.pool.clone();
+                async move {
+                    sqlx::query_as::<_, crate::router::TargetSchedulingSnapshot>(
+                        ROUTE_SCHEDULING_SQL,
+                    )
+                    .bind(hour_ago)
+                    .fetch_all(&pool)
+                    .await
                 }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to refresh confirmed route scheduling usage");
-                let targets = self.last_route_snapshot.read().clone();
-                RouteSchedulingUsage {
-                    targets,
-                    stale: true,
-                }
-            }
-        }
+            })
+            .await
     }
 
     async fn stats_overview(
@@ -540,7 +530,7 @@ mod tests {
     async fn verify_final_failure_counts(pool: &Pool<Postgres>) -> anyhow::Result<()> {
         let baseline_store = PostgresUsageStatsStore {
             pool: pool.clone(),
-            last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
         let recent_baseline = baseline_store
             .stats_overview(window(1), StatsFilter::All)
@@ -680,7 +670,7 @@ mod tests {
         }
         let store = PostgresUsageStatsStore {
             pool: pool.clone(),
-            last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
         let recent_overview = store.stats_overview(window(1), StatsFilter::All).await?;
         assert_eq!(
@@ -884,26 +874,18 @@ mod tests {
             eprintln!("skip PostgreSQL usage stats verification: DB_URL is not set");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_usage_stats_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_usage_stats_test",
+            1,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let store = PostgresUsageStatsStore {
-                    pool: pool.clone(),
-                    last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
-                };
+            let store = PostgresUsageStatsStore {
+                pool: pool.clone(),
+                route_snapshot: crate::storage::RouteSnapshotCache::default(),
+            };
                 assert_eq!(store.stats_overview(window(3), StatsFilter::All).await?.avg_output_tps, None);
                 assert_eq!(store.stats_overview(window(3), StatsFilter::All).await?.avg_first_token_ms, None);
                 assert!(store.stats_series(window(3), StatsFilter::All, 3_600_000).await?.is_empty());
@@ -1103,16 +1085,9 @@ mod tests {
                 verify_fixed_range_survives_detail_cleanup(&pool).await?;
                 verify_hourly_scheduling_retains_partial_usage(&pool).await?;
                 Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            pool.close().await;
-            result
         }
         .await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
+        let cleanup = isolated.close().await;
         result?;
         cleanup?;
         Ok(())
@@ -1125,7 +1100,7 @@ mod tests {
         };
         let store = PostgresUsageStatsStore {
             pool: pool.clone(),
-            last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
         insert_turn(
             pool,
@@ -1297,7 +1272,7 @@ mod tests {
         };
         let store = PostgresUsageStatsStore {
             pool: pool.clone(),
-            last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
 
         // 同一 Model Turn 内多次失败后成功：只计一次恢复。
@@ -1631,7 +1606,7 @@ mod tests {
             .execute(pool).await?;
         let store = PostgresUsageStatsStore {
             pool: pool.clone(),
-            last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
         let overview = store.stats_overview(selected, StatsFilter::All).await?;
         assert_eq!(overview.total_requests, 2);
@@ -1767,29 +1742,18 @@ mod tests {
             eprintln!("skip PostgreSQL filtered stats verification: DB_URL is not set");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!(
-            "stravia_stats_filter_test_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_stats_filter_test",
+            1,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let store = PostgresUsageStatsStore {
-                    pool: pool.clone(),
-                    last_route_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
-                };
+            let store = PostgresUsageStatsStore {
+                pool: pool.clone(),
+                route_snapshot: crate::storage::RouteSnapshotCache::default(),
+            };
                 let recent = chrono::Utc::now().timestamp_millis() - 10_000;
                 insert_turn(&pool, "a-ok", recent, "model-a", "key-a").await?;
                 insert_turn(&pool, "a-error", recent, "model-a", "key-a").await?;
@@ -1982,17 +1946,10 @@ mod tests {
                     .stats_overview(window(1), StatsFilter::Providers(Vec::new()))
                     .await
                     .is_err());
-                Ok(())
-            }
-            .await;
-            pool.close().await;
-            result
+                Ok::<_, anyhow::Error>(())
         }
         .await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
+        isolated.close().await?;
         result
     }
 }

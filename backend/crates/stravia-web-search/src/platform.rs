@@ -1,78 +1,45 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::hook::{
     ActionBatch, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId, HookRejection,
-    HookSession, PlatformTool, PlatformToolError, PlatformToolOutput, ResponsePatch,
-    SessionContext, ToolExecutionContext, ToolId, ToolProgress, ToolProgressSink,
+    HookSession, PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, ReadExposureScope, ResponsePatch,
+    SessionContext, ToolProgress, ToolProgressSink,
 };
+use stravia_runtime_contract::protocol::ids::Protocol;
 use stravia_runtime_contract::protocol::ir::{
-    ContentBlock, NativeTool, NativeToolKind, ToolChoice, WebSearchTool,
+    AiItem, ContentBlock, MessageContent, NativeTool, NativeToolKind, Role,
+    STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX, ToolChoice, WebSearchTool,
 };
 
 use stravia_web_access_contract::read_path::{
     ReadBody, ReadInput, ReadTarget, decode_read_input, parse_read_input,
 };
 
-use super::{SearchTurnId, WebSearchEvent, WebSearchInput, WebSearchRunPolicy, WebSearchRunner};
+use super::{
+    SearchSource, SearchTurnId, WebSearchError, WebSearchEvent, WebSearchInput, WebSearchResult,
+    WebSearchRunPolicy, WebSearchRunner,
+};
 
 pub const PUBLIC_WEB_SEARCH_TOOL_ID: &str = "stravia-read";
 pub const PUBLIC_WEB_SEARCH_TOOL_NAME: &str = "StraviaRead";
-const MAX_PUBLIC_DEADLINE: Duration = Duration::from_secs(15 * 60);
+const MAX_PUBLIC_DEADLINE: Duration = PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT;
 
-pub type BuiltinExtensions = (Vec<Arc<dyn Hook>>, Vec<Arc<dyn PlatformTool>>);
-
-pub fn builtin_extensions(gateway: Arc<dyn crate::host::PublicSearchHost>) -> BuiltinExtensions {
-    (
-        vec![Arc::new(WebSearchHook {
-            gateway: gateway.clone(),
-        })],
-        vec![Arc::new(WebSearchPlatformTool {
-            gateway: gateway.clone(),
-        })],
-    )
+pub fn hook(gateway: Arc<dyn crate::host::PublicSearchHost>) -> Arc<dyn Hook> {
+    Arc::new(WebSearchHook { gateway })
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicSearchInput {
-    query: String,
-    #[serde(default)]
-    previous_path: Option<String>,
-    #[serde(default)]
-    allowed_domains: Option<Vec<String>>,
-}
-
-pub fn input_schema() -> Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "query": {
-                "type": "string",
-                "minLength": 1,
-                "description": "The question or topic to search. UTF-8 encoding must not exceed 64 KiB."
-            },
-            "previous_path": {
-                "type": ["string", "null"],
-                "pattern": "^stravia://turns/[a-z]{28}$",
-                "maxLength": 128,
-                "description": "An exact prior stravia://turns/<turn-id> path to continue or branch from."
-            },
-            "allowed_domains": {
-                "type": ["array", "null"],
-                "maxItems": 20,
-                "items": { "type": "string" }
-            }
-        },
-        "required": ["query", "previous_path", "allowed_domains"],
-        "additionalProperties": false
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicSearchRequest {
+    pub query: String,
+    pub previous_turn_id: Option<SearchTurnId>,
+    pub allowed_domains: Option<Vec<String>>,
 }
 
 pub async fn is_available(
@@ -93,60 +60,35 @@ async fn authorized_search_access(
     Some(access)
 }
 
-pub async fn execute(
+pub async fn execute_request(
     gateway: &dyn crate::host::PublicSearchHost,
-    arguments: Value,
+    request: PublicSearchRequest,
     principal: Principal,
     cancellation: stravia_runtime_contract::CancellationToken,
     progress: Option<Arc<dyn ToolProgressSink>>,
-) -> Result<Value, Value> {
+) -> Result<WebSearchResult, WebSearchError> {
     if !is_available(gateway, &principal).await {
         return Err(unavailable_error());
     }
-    let request: PublicSearchInput = serde_json::from_value(arguments).map_err(|error| {
-        serde_json::json!({
-            "error": {
-                "code": "invalid_input",
-                "message": format!("invalid web_search arguments: {error}")
-            }
-        })
-    })?;
     let runner: WebSearchRunner = gateway.runner().await.map_err(|_| unavailable_error())?;
-    let previous_turn_id = request
-        .previous_path
-        .as_deref()
-        .map(SearchTurnId::from_reference)
-        .transpose()
-        .map_err(|error| {
-            serde_json::json!({
-                "error": { "code": "invalid_input", "message": error.to_string() }
-            })
-        })?;
     let policy = request
         .allowed_domains
         .map(|allowed_domains| WebSearchRunPolicy { allowed_domains });
     let mut stream = runner.run(WebSearchInput {
         principal,
         query: request.query,
-        previous_turn_id,
+        previous_turn_id: request.previous_turn_id,
         policy,
         cancellation,
         deadline: Instant::now() + MAX_PUBLIC_DEADLINE,
     });
     while let Some(event) = stream.next().await {
         match event {
-            WebSearchEvent::Completed(result) | WebSearchEvent::Partial(result) => {
-                return serde_json::to_value(result).map_err(|_| {
-                    serde_json::json!({
-                        "error": {
-                            "code": "result_encoding_failed",
-                            "message": "Web Search result could not be encoded"
-                        }
-                    })
-                });
+            WebSearchEvent::Completed(result) => {
+                return Ok(result);
             }
             WebSearchEvent::Failed(error) => {
-                return Err(serde_json::json!({ "error": error }));
+                return Err(error);
             }
             WebSearchEvent::Progress {
                 call_id,
@@ -165,12 +107,10 @@ pub async fn execute(
             WebSearchEvent::RunStarted { .. } => {}
         }
     }
-    Err(serde_json::json!({
-        "error": {
-            "code": "search_incomplete",
-            "message": "Web Search ended without a terminal result"
-        }
-    }))
+    Err(WebSearchError::new(
+        "search_incomplete",
+        "Web Search ended without a terminal result",
+    ))
 }
 
 fn search_phase_name(phase: super::WebSearchPhase) -> &'static str {
@@ -183,86 +123,8 @@ fn search_phase_name(phase: super::WebSearchPhase) -> &'static str {
     }
 }
 
-fn unavailable_error() -> Value {
-    serde_json::json!({
-        "error": {
-            "code": "web_search_unavailable",
-            "message": "Web Search is unavailable"
-        }
-    })
-}
-
-struct WebSearchPlatformTool {
-    gateway: Arc<dyn crate::host::PublicSearchHost>,
-}
-
-#[async_trait]
-impl PlatformTool for WebSearchPlatformTool {
-    fn read_domain(&self) -> Option<stravia_runtime_contract::hook::StraviaReadDomain> {
-        Some(stravia_runtime_contract::hook::StraviaReadDomain::Query)
-    }
-
-    fn id(&self) -> ToolId {
-        ToolId::new(PUBLIC_WEB_SEARCH_TOOL_ID)
-    }
-
-    fn external_name(&self) -> &str {
-        PUBLIC_WEB_SEARCH_TOOL_NAME
-    }
-
-    fn description(&self) -> Option<&str> {
-        Some("Search the public web and return a complete sourced report.")
-    }
-
-    fn parameters(&self) -> Value {
-        input_schema()
-    }
-    fn parallel_safe(&self) -> bool {
-        true
-    }
-
-    async fn execute(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-    ) -> Result<Value, PlatformToolError> {
-        execute(
-            self.gateway.as_ref(),
-            arguments,
-            context.principal,
-            context.cancellation,
-            context.progress,
-        )
-        .await
-        .map_err(|error| PlatformToolError::new(error.to_string()))
-    }
-
-    async fn execute_result(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-    ) -> Result<PlatformToolOutput, PlatformToolError> {
-        match execute(
-            self.gateway.as_ref(),
-            arguments,
-            context.principal,
-            context.cancellation,
-            context.progress,
-        )
-        .await
-        {
-            Ok(result) => Ok(PlatformToolOutput {
-                content: vec![ContentBlock::Unknown { raw: result }],
-                is_error: false,
-                metadata: serde_json::Map::new(),
-            }),
-            Err(error) => Ok(PlatformToolOutput {
-                content: vec![ContentBlock::Unknown { raw: error }],
-                is_error: true,
-                metadata: serde_json::Map::new(),
-            }),
-        }
-    }
+fn unavailable_error() -> WebSearchError {
+    WebSearchError::new("web_search_unavailable", "Web Search is unavailable")
 }
 
 struct WebSearchHook {
@@ -273,7 +135,12 @@ impl Hook for WebSearchHook {
     fn descriptor(&self) -> HookDescriptor {
         HookDescriptor {
             id: HookId::new("web-search"),
-            event_kinds: vec![EventKind::Request, EventKind::UpstreamResponse],
+            event_kinds: vec![
+                EventKind::Request,
+                EventKind::UpstreamResponse,
+                EventKind::ToolResult,
+                EventKind::ClientOutput,
+            ],
             requires_full_context: false,
             max_buffered_bytes: 0,
             max_delayed_events: 0,
@@ -285,23 +152,38 @@ impl Hook for WebSearchHook {
             gateway: self.gateway.clone(),
             principal: context.principal.clone(),
             resolved: context.tools_fixed,
+            anthropic_native_search: false,
             native_filters: None,
+            current_leg_is_platform_only: false,
+            pending_search_calls: HashMap::new(),
+            completed_searches: Vec::new(),
         })
     }
+}
+
+struct CompletedAnthropicWebSearch {
+    query: String,
+    outcome: Result<Vec<SearchSource>, &'static str>,
 }
 
 struct WebSearchHookSession {
     gateway: Arc<dyn crate::host::PublicSearchHost>,
     principal: Principal,
     resolved: bool,
+    anthropic_native_search: bool,
     native_filters: Option<DomainFilters>,
+    current_leg_is_platform_only: bool,
+    pending_search_calls: HashMap<String, String>,
+    completed_searches: Vec<CompletedAnthropicWebSearch>,
 }
 
 #[async_trait]
 impl HookSession for WebSearchHookSession {
     async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
         match event {
-            HookEvent::Request { current, .. } if !self.resolved => {
+            HookEvent::Request {
+                session, current, ..
+            } if !self.resolved => {
                 self.resolved = true;
                 let native = native_web_search_tool(current);
                 let filters = match native.map(DomainFilters::from_native_tool).transpose() {
@@ -311,42 +193,45 @@ impl HookSession for WebSearchHookSession {
                 if let Some(batch) = client_web_search_precedence(current) {
                     return Ok(batch);
                 }
-                let Some(_access) =
-                    authorized_search_access(self.gateway.as_ref(), &self.principal).await
-                else {
-                    return if native.is_some() {
-                        Ok(reject(
-                            403,
-                            "web_search_unavailable",
-                            "Web Search is unavailable",
-                        ))
-                    } else {
-                        Ok(ActionBatch::default())
-                    };
-                };
                 if native.is_none() {
                     return Ok(ActionBatch::default());
                 }
-                let mut actions = Vec::with_capacity(2);
-                if native.is_some() {
-                    self.native_filters = filters;
-                    if matches!(
-                        &current.tool_choice,
-                        Some(ToolChoice::Native(NativeToolKind::WebSearch))
-                    ) {
-                        actions.push(HookAction::PatchRequest(Box::new(
-                            stravia_runtime_contract::hook::RequestPatch::SetToolChoice(Some(
-                                ToolChoice::Named {
-                                    name: PUBLIC_WEB_SEARCH_TOOL_NAME.into(),
-                                },
-                            )),
-                        )));
-                    }
+                if authorized_search_access(self.gateway.as_ref(), &self.principal)
+                    .await
+                    .is_none()
+                {
+                    return Ok(reject(
+                        403,
+                        "web_search_unavailable",
+                        "Web Search is unavailable",
+                    ));
                 }
-                actions.push(HookAction::ExposeRead {
-                    scope: stravia_runtime_contract::hook::ReadExposureScope::new(true, false),
-                    description: "Use StraviaRead with path stravia://search and the query in question for complete sourced research, or a public HTTP(S) URL for webpage Markdown and file import.".into(),
-                });
+                let mut parameters = current.parameters.clone();
+                parameters
+                    .native_tools
+                    .retain(|tool| !matches!(tool, NativeTool::WebSearch(_)));
+                let mut actions = Vec::with_capacity(3);
+                actions.push(HookAction::PatchRequest(Box::new(
+                    stravia_runtime_contract::hook::RequestPatch::SetParameters(Box::new(
+                        parameters,
+                    )),
+                )));
+                self.native_filters = filters;
+                self.anthropic_native_search =
+                    session.ingress.protocol == Protocol::AnthropicMessages;
+                if matches!(
+                    &current.tool_choice,
+                    Some(ToolChoice::Native(NativeToolKind::WebSearch))
+                ) {
+                    actions.push(HookAction::PatchRequest(Box::new(
+                        stravia_runtime_contract::hook::RequestPatch::SetToolChoice(Some(
+                            ToolChoice::Named {
+                                name: PUBLIC_WEB_SEARCH_TOOL_NAME.into(),
+                            },
+                        )),
+                    )));
+                }
+                actions.push(HookAction::expose_read(ReadExposureScope::new(true, false)));
                 Ok(ActionBatch { actions })
             }
             HookEvent::Request { current, .. } if self.native_filters.is_some() => {
@@ -366,6 +251,8 @@ impl HookSession for WebSearchHookSession {
                 let Some(filters) = self.native_filters.as_ref() else {
                     return Ok(ActionBatch::default());
                 };
+                self.current_leg_is_platform_only =
+                    !classified.platform.is_empty() && classified.client.is_empty();
                 let mut actions = Vec::new();
                 for platform_call in &classified.platform {
                     if platform_call.tool_id.as_str() != PUBLIC_WEB_SEARCH_TOOL_ID {
@@ -378,6 +265,19 @@ impl HookSession for WebSearchHookSession {
                     };
                     let gateway = self.gateway.as_ref();
                     let principal = &self.principal;
+                    if self.anthropic_native_search
+                        && let Some(query) =
+                            extract_search_query(&arguments, |turn_id| async move {
+                                match gateway.runner().await {
+                                    Ok(runner) => runner.is_search_turn(principal, &turn_id).await,
+                                    Err(_) => false,
+                                }
+                            })
+                            .await
+                    {
+                        self.pending_search_calls
+                            .insert(platform_call.call.id.as_str().to_owned(), query);
+                    }
                     let Some(rewritten) =
                         rewritten_arguments(&arguments, filters, |turn_id| async move {
                             match gateway.runner().await {
@@ -396,12 +296,151 @@ impl HookSession for WebSearchHookSession {
                 }
                 Ok(ActionBatch { actions })
             }
+            HookEvent::ToolResult { result, .. } => {
+                if !self.anthropic_native_search
+                    || result.tool_id.as_str() != PUBLIC_WEB_SEARCH_TOOL_ID
+                {
+                    return Ok(ActionBatch::default());
+                }
+                let Some(query) = self.pending_search_calls.remove(result.call_id.as_str()) else {
+                    return Ok(ActionBatch::default());
+                };
+                let outcome = if result.is_error {
+                    let error_code = result
+                        .content
+                        .pointer("/error/code")
+                        .and_then(Value::as_str);
+                    Err(anthropic_web_search_error_code(error_code))
+                } else {
+                    let raw = result
+                        .metadata
+                        .get("stravia_web_search")
+                        .unwrap_or(&result.content);
+                    Ok(extract_web_search_sources(raw))
+                };
+                self.completed_searches
+                    .push(CompletedAnthropicWebSearch { query, outcome });
+                Ok(ActionBatch::default())
+            }
+            HookEvent::ClientOutput { response, .. } => {
+                if !self.anthropic_native_search
+                    || self.current_leg_is_platform_only
+                    || self.completed_searches.is_empty()
+                {
+                    return Ok(ActionBatch::default());
+                }
+                let searches = std::mem::take(&mut self.completed_searches);
+                let mut items = Vec::with_capacity(searches.len() * 2 + response.items.len());
+                for search in searches {
+                    let tool_use_id = format!(
+                        "{STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX}{}",
+                        stravia_runtime_contract::identifier::new_id()
+                    );
+                    items.push(AiItem {
+                        role: Role::Assistant,
+                        content: MessageContent::Blocks(vec![ContentBlock::ServerToolUse {
+                            id: tool_use_id.clone().into(),
+                            name: "web_search".into(),
+                            input: json!({ "query": search.query }),
+                            server_type: Some("server_tool_use".into()),
+                            cache_control: None,
+                        }]),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        meta: None,
+                    });
+                    let result_content = match search.outcome {
+                        Ok(sources) => Value::Array(
+                            sources
+                                .into_iter()
+                                .map(|source| {
+                                    let title = source.title.unwrap_or_else(|| source.url.clone());
+                                    json!({
+                                        "type": "web_search_result",
+                                        "url": source.url,
+                                        "title": title,
+                                        "encrypted_content": "",
+                                        "page_age": Value::Null,
+                                    })
+                                })
+                                .collect(),
+                        ),
+                        Err(error_code) => json!({
+                            "type": "web_search_tool_result_error",
+                            "error_code": error_code,
+                        }),
+                    };
+                    items.push(AiItem {
+                        role: Role::Assistant,
+                        content: MessageContent::Blocks(vec![ContentBlock::ServerToolResult {
+                            tool_use_id: tool_use_id.into(),
+                            content: result_content,
+                            content_kind: None,
+                            server_type: Some("web_search_tool_result".into()),
+                            cache_control: None,
+                        }]),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        meta: None,
+                    });
+                }
+                items.extend(response.items.iter().cloned());
+                Ok(ActionBatch::one(HookAction::PatchResponse(
+                    ResponsePatch::ReplaceItems(items),
+                )))
+            }
             _ => Ok(ActionBatch::default()),
         }
     }
 
     fn requires_terminal_buffering(&self) -> bool {
-        self.native_filters.is_some()
+        self.anthropic_native_search
+            || self
+                .native_filters
+                .as_ref()
+                .is_some_and(|filters| filters.allowed_domains.is_some())
+    }
+}
+
+async fn extract_search_query<F, Fut>(
+    arguments: &serde_json::Map<String, Value>,
+    is_search_turn: F,
+) -> Option<String>
+where
+    F: FnOnce(SearchTurnId) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let decoded = decode_read_input(Value::Object(arguments.clone())).ok()?;
+    match parse_read_input(&decoded).ok()? {
+        ReadTarget::Search(search) => Some(search.query),
+        ReadTarget::Continuation(continuation) => {
+            let turn_id = SearchTurnId::from_reference(&continuation.turn_path).ok()?;
+            is_search_turn(turn_id)
+                .await
+                .then_some(continuation.question)
+        }
+        ReadTarget::Resource(_)
+        | ReadTarget::SearchSource(_)
+        | ReadTarget::ToolExecution(_)
+        | ReadTarget::History(_) => None,
+    }
+}
+
+fn extract_web_search_sources(raw: &Value) -> Vec<SearchSource> {
+    if let Ok(parsed) = serde_json::from_value::<WebSearchResult>(raw.clone()) {
+        return parsed.report.sources;
+    }
+    raw.pointer("/report/sources")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Vec<SearchSource>>(value).ok())
+        .unwrap_or_default()
+}
+
+fn anthropic_web_search_error_code(code: Option<&str>) -> &'static str {
+    match code {
+        Some("invalid_input" | "invalid_arguments") => "invalid_tool_input",
+        Some("too_many_requests" | "rate_limited") => "too_many_requests",
+        _ => "unavailable",
     }
 }
 
@@ -496,7 +535,10 @@ where
             let turn_id = SearchTurnId::from_reference(&continuation.turn_path).ok()?;
             is_search_turn(turn_id).await
         }
-        ReadTarget::Resource(_) | ReadTarget::ToolExecution(_) | ReadTarget::History(_) => false,
+        ReadTarget::Resource(_)
+        | ReadTarget::SearchSource(_)
+        | ReadTarget::ToolExecution(_)
+        | ReadTarget::History(_) => false,
     };
     if !applies {
         return None;
@@ -539,13 +581,56 @@ fn reject(status: u16, code: &str, message: &str) -> ActionBatch {
     }))
 }
 
+fn search_report_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Search Report returned by the search backend.",
+        "properties": {
+            "answer": {
+                "type": "string",
+                "description": "Markdown answer."
+            },
+            "sources": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Turn-scoped source reference path."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Source URL."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional source title."
+                        }
+                    },
+                    "required": ["path", "url"],
+                    "additionalProperties": false
+                }
+            },
+            "limitations": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                }
+            }
+        },
+        "required": ["answer", "sources", "limitations"],
+        "additionalProperties": false
+    })
+}
+
 pub fn output_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "properties": {
             "path": { "type": "string", "pattern": "^stravia://turns/[a-z]{28}$" },
-            "completion": { "type": "string", "enum": ["complete", "partial"] },
-            "report": crate::local::search_report_schema(),
+            "completion": { "type": "string", "enum": ["complete"] },
+            "report": search_report_schema(),
             "pagination": stravia_web_access_contract::read_path::pagination_schema()
         },
         "required": ["path", "completion", "report"],
@@ -557,41 +642,6 @@ pub fn output_schema() -> Value {
 mod tests {
     use super::*;
     use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, ToolSpec};
-
-    #[test]
-    fn input_schema_is_strict_function_compatible() {
-        let schema = input_schema();
-        let properties = schema["properties"]
-            .as_object()
-            .expect("input schema properties must be an object");
-
-        assert_eq!(
-            schema["required"],
-            serde_json::json!(["query", "previous_path", "allowed_domains"])
-        );
-        assert_eq!(
-            properties["previous_path"]["type"],
-            serde_json::json!(["string", "null"])
-        );
-        assert_eq!(
-            properties["allowed_domains"]["type"],
-            serde_json::json!(["array", "null"])
-        );
-        assert!(properties.get("blocked_domains").is_none());
-    }
-
-    #[test]
-    fn public_search_input_rejects_blocked_domains_as_an_unknown_field() {
-        assert!(
-            serde_json::from_value::<PublicSearchInput>(serde_json::json!({
-                "query": "Search the claim",
-                "previous_path": None::<String>,
-                "allowed_domains": None::<Vec<String>>,
-                "blocked_domains": []
-            }))
-            .is_err()
-        );
-    }
 
     #[test]
     fn native_blocked_domain_filters_are_rejected_as_unsupported() {
@@ -749,6 +799,7 @@ mod tests {
         );
         for path in [
             "https://example.com/page".to_owned(),
+            format!("{TURN_PATH}/sources/1"),
             format!("stravia://artifacts/{}", "a".repeat(55)),
             "stravia://tool-executions/abcdefghijklmnopqrstuvwxyzab".to_owned(),
             "search://plain".to_owned(),
@@ -844,5 +895,332 @@ mod tests {
         let batch = client_web_search_precedence(&request).expect("client-owned collision");
 
         assert!(batch.actions.is_empty());
+    }
+
+    struct ReadySearchHost;
+
+    #[async_trait]
+    impl crate::host::PublicSearchHost for ReadySearchHost {
+        async fn authorize(&self, _principal: &Principal) -> Option<crate::host::SearchAccess> {
+            Some(crate::host::SearchAccess {
+                transparent_injection_enabled: false,
+            })
+        }
+
+        async fn runner_ready(&self) -> bool {
+            true
+        }
+
+        async fn config(&self) -> Result<crate::WebSearchConfig, crate::WebSearchError> {
+            Ok(crate::WebSearchConfig {
+                enabled: true,
+                ..Default::default()
+            })
+        }
+
+        async fn runner(&self) -> Result<WebSearchRunner, crate::WebSearchError> {
+            Err(unavailable_error())
+        }
+    }
+
+    fn hook_session_context(
+        ingress: stravia_runtime_contract::protocol::ids::ProtocolId,
+    ) -> SessionContext {
+        SessionContext {
+            tools_fixed: false,
+            request_id: "req-1".into(),
+            run_id: "run-1".into(),
+            interaction_id: None,
+            ingress,
+            transport: stravia_runtime_contract::hook::TransportKind::Http,
+            principal: Principal::new("test-key"),
+            transparent_injections: None,
+            cancellation: stravia_runtime_contract::CancellationToken::new(),
+            inherited_media_turns: Vec::new(),
+            response_id: None,
+            previous_response_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_hook_strips_native_web_search_and_projects_anthropic_server_blocks() {
+        use stravia_runtime_contract::hook::{
+            ClassifiedToolCalls, ContextCompleteness, ContextSnapshot, PlatformToolCall,
+            PlatformToolResult, RouteContext, ToolId,
+        };
+        use stravia_runtime_contract::protocol::ids::{
+            ANTHROPIC_MESSAGES_2023_06_01, OPEN_RESPONSES_2026_04_24,
+        };
+        use stravia_runtime_contract::protocol::ir::{
+            AiResponse, CodeExecutionTool, ToolCall, ToolResultContentKind,
+        };
+
+        let hook = hook(Arc::new(ReadySearchHost));
+        let route = RouteContext {
+            model_id: "claude".into(),
+            provider_id: "p".into(),
+            target_id: "t".into(),
+            egress: Some(ANTHROPIC_MESSAGES_2023_06_01),
+        };
+        let empty_context = ContextSnapshot {
+            system: None,
+            items: Vec::new(),
+            completeness: ContextCompleteness::Full,
+            checkpoints: Vec::new(),
+        };
+
+        // 1. Anthropic ingress: strips NativeTool::WebSearch (keeping CodeExecution),
+        //    exposes StraviaRead, tracks search call & result, and synthesizes Anthropic
+        //    server_tool_use + web_search_tool_result blocks on final ClientOutput.
+        let ctx = hook_session_context(ANTHROPIC_MESSAGES_2023_06_01);
+        let mut session = hook.create_session(&ctx);
+        assert!(
+            !session.requires_terminal_buffering(),
+            "requests without Anthropic native web_search must stream live without buffering"
+        );
+        let mut request = AiRequest::new("claude", Vec::<AiItem>::new());
+        request
+            .parameters
+            .native_tools
+            .push(NativeTool::WebSearch(WebSearchTool::default()));
+        request
+            .parameters
+            .native_tools
+            .push(NativeTool::CodeExecution(CodeExecutionTool::default()));
+        request.tool_choice = Some(ToolChoice::Native(NativeToolKind::WebSearch));
+
+        let req_batch = session
+            .handle(HookEvent::Request {
+                session: &ctx,
+                original: &empty_context,
+                read_scope: ReadExposureScope::NONE,
+                read_declared: false,
+                current: &request,
+                input_start: 0,
+                context: &empty_context,
+                route: None,
+                round: 0,
+            })
+            .await
+            .expect("request hook");
+        assert!(req_batch.actions.iter().any(|action| matches!(
+            action,
+            HookAction::PatchRequest(patch)
+                if matches!(
+                    patch.as_ref(),
+                    stravia_runtime_contract::hook::RequestPatch::SetParameters(parameters)
+                        if matches!(
+                            parameters.native_tools.as_slice(),
+                            [NativeTool::CodeExecution(_)]
+                        )
+                )
+        )));
+        assert!(req_batch.actions.iter().any(|action| matches!(
+            action,
+            HookAction::PatchRequest(patch)
+                if matches!(
+                    patch.as_ref(),
+                    stravia_runtime_contract::hook::RequestPatch::SetToolChoice(
+                        Some(ToolChoice::Named { name })
+                    ) if name == PUBLIC_WEB_SEARCH_TOOL_NAME
+                )
+        )));
+        assert!(
+            req_batch
+                .actions
+                .iter()
+                .any(|action| matches!(action, HookAction::ExposeRead { .. }))
+        );
+        assert!(
+            session.requires_terminal_buffering(),
+            "Anthropic native web_search requires terminal buffering to project server blocks"
+        );
+
+        // Round 0: platform-only StraviaRead search call.
+        let platform_call = PlatformToolCall {
+            tool_id: ToolId::new(PUBLIC_WEB_SEARCH_TOOL_ID),
+            call: ToolCall {
+                id: "call_search_1".into(),
+                name: PUBLIC_WEB_SEARCH_TOOL_NAME.into(),
+                arguments: json!({
+                    "path": "stravia://search",
+                    "body": {"question": "latest rust release"}
+                })
+                .to_string(),
+            },
+        };
+        let hidden_classified = ClassifiedToolCalls {
+            platform: vec![platform_call],
+            client: Vec::new(),
+        };
+        let empty_resp = AiResponse::new("resp-0", "claude");
+        session
+            .handle(HookEvent::UpstreamResponse {
+                session: &ctx,
+                request: &request,
+                response: &empty_resp,
+                classified: &hidden_classified,
+                route: &route,
+                round: 0,
+            })
+            .await
+            .expect("upstream response round 0");
+        let hidden_client_out = session
+            .handle(HookEvent::ClientOutput {
+                session: &ctx,
+                response: &empty_resp,
+                route: &route,
+                round: 0,
+            })
+            .await
+            .expect("client output round 0");
+        assert!(hidden_client_out.actions.is_empty());
+
+        // ToolResult delivers search sources via stravia_web_search metadata.
+        let search_payload = json!({
+            "path": format!("stravia://turns/{}", "a".repeat(28)),
+            "completion": "complete",
+            "report": {
+                "answer": "Rust 1.90 released.",
+                "sources": [{
+                    "path": format!("stravia://turns/{}/sources/1", "a".repeat(28)),
+                    "url": "https://blog.rust-lang.org/1.90",
+                    "title": "Announcing Rust 1.90"
+                }],
+                "limitations": []
+            }
+        });
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("stravia_web_search".into(), search_payload.clone());
+        let tool_result = PlatformToolResult {
+            tool_id: ToolId::new(PUBLIC_WEB_SEARCH_TOOL_ID),
+            call_id: "call_search_1".into(),
+            content: search_payload,
+            content_kind: ToolResultContentKind::Json,
+            is_error: false,
+            metadata,
+        };
+        session
+            .handle(HookEvent::ToolResult {
+                session: &ctx,
+                result: &tool_result,
+                route: &route,
+                round: 0,
+            })
+            .await
+            .expect("tool result");
+
+        // Round 1: visible text response.
+        let mut final_response = AiResponse::new("resp-1", "claude");
+        final_response.items = vec![AiItem::output_text("Rust 1.90 is the latest release.")];
+        session
+            .handle(HookEvent::UpstreamResponse {
+                session: &ctx,
+                request: &request,
+                response: &final_response,
+                classified: &ClassifiedToolCalls::default(),
+                route: &route,
+                round: 1,
+            })
+            .await
+            .expect("upstream response round 1");
+        let visible_batch = session
+            .handle(HookEvent::ClientOutput {
+                session: &ctx,
+                response: &final_response,
+                route: &route,
+                round: 1,
+            })
+            .await
+            .expect("client output round 1");
+        let [HookAction::PatchResponse(ResponsePatch::ReplaceItems(items))] =
+            visible_batch.actions.as_slice()
+        else {
+            panic!(
+                "expected ReplaceItems action, got {:?}",
+                visible_batch.actions
+            );
+        };
+        assert_eq!(items.len(), 3);
+        let tool_use_id = match &items[0].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ServerToolUse {
+                    id,
+                    name,
+                    input,
+                    server_type,
+                    ..
+                } => {
+                    assert!(
+                        id.as_str()
+                            .starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX)
+                    );
+                    assert_eq!(name, "web_search");
+                    assert_eq!(input, &json!({"query": "latest rust release"}));
+                    assert_eq!(server_type.as_deref(), Some("server_tool_use"));
+                    id.clone()
+                }
+                other => panic!("expected ServerToolUse, got {other:?}"),
+            },
+            other => panic!("expected blocks, got {other:?}"),
+        };
+        match &items[1].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ServerToolResult {
+                    tool_use_id: result_id,
+                    content,
+                    server_type,
+                    ..
+                } => {
+                    assert_eq!(result_id, &tool_use_id);
+                    assert_eq!(server_type.as_deref(), Some("web_search_tool_result"));
+                    assert_eq!(content[0]["type"], "web_search_result");
+                    assert_eq!(content[0]["url"], "https://blog.rust-lang.org/1.90");
+                    assert_eq!(content[0]["title"], "Announcing Rust 1.90");
+                    assert_eq!(content[0]["encrypted_content"], "");
+                }
+                other => panic!("expected ServerToolResult, got {other:?}"),
+            },
+            other => panic!("expected blocks, got {other:?}"),
+        }
+        assert!(matches!(
+            &items[2].content,
+            MessageContent::Text(text) if text.as_str() == "Rust 1.90 is the latest release."
+        ));
+
+        // 2. Non-Anthropic ingress (e.g. Open Responses / Codex): strips NativeTool::WebSearch
+        //    too, and does NOT synthesize Anthropic server blocks.
+        let responses_ctx = hook_session_context(OPEN_RESPONSES_2026_04_24);
+        let mut responses_session = hook.create_session(&responses_ctx);
+        let responses_req_batch = responses_session
+            .handle(HookEvent::Request {
+                session: &responses_ctx,
+                original: &empty_context,
+                read_scope: ReadExposureScope::NONE,
+                read_declared: false,
+                current: &request,
+                input_start: 0,
+                context: &empty_context,
+                route: None,
+                round: 0,
+            })
+            .await
+            .expect("open responses request hook");
+        assert!(responses_req_batch.actions.iter().any(|action| matches!(
+            action,
+            HookAction::PatchRequest(patch)
+                if matches!(
+                    patch.as_ref(),
+                    stravia_runtime_contract::hook::RequestPatch::SetParameters(parameters)
+                        if matches!(
+                            parameters.native_tools.as_slice(),
+                            [NativeTool::CodeExecution(_)]
+                        )
+                )
+        )));
+        assert!(
+            !responses_session.requires_terminal_buffering(),
+            "non-Anthropic web_search sessions must not enable terminal buffering"
+        );
     }
 }

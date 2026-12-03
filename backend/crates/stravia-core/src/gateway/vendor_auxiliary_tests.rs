@@ -391,7 +391,7 @@ async fn create_vendor_provider(
             },
             credential,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
 }
@@ -472,7 +472,7 @@ async fn start_devin_session(
                 protocol: Some("devin-connect".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Auto,
@@ -510,7 +510,7 @@ async fn sign_in_devin_manually(
                 protocol: Some("devin-connect".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -563,7 +563,7 @@ fn devin_oauth_provider(name: &str) -> CreateProvider {
         },
         credential: ProviderCredentialInput::None,
         vendor_options: Default::default(),
-        use_proxy: false,
+        proxy_mode: "none".into(),
     }
 }
 
@@ -596,7 +596,7 @@ async fn synthetic_oauth_provider(
                 protocol: Some(protocol.into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -652,7 +652,7 @@ async fn synthetic_oauth_provider(
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -743,8 +743,7 @@ async fn antigravity_independent_image_recovery_case(
     // Unlike the auxiliary-only fixtures, this consumer needs a SQL-backed
     // API-key store; keep its database isolated from every other fixture.
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["antigravity"], storage).await?;
     // Leave time running while SQLx performs real filesystem I/O; the
@@ -788,6 +787,7 @@ async fn antigravity_independent_image_recovery_case(
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(retry_budget),
                 target_cooldown_ms: Some(0),
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -804,6 +804,7 @@ async fn antigravity_independent_image_recovery_case(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: Vec::new(),
             spend_limit: None,
         })
@@ -1128,7 +1129,7 @@ async fn codex_unsaved_connection_authorizes_and_checks_credentials() -> anyhow:
                 protocol: None,
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -1166,7 +1167,7 @@ async fn codex_unsaved_connection_authorizes_and_checks_credentials() -> anyhow:
                 options: BTreeMap::new(),
                 credentials: BTreeMap::new(),
             }),
-            use_proxy: Some(false),
+            proxy_mode: Some("none".into()),
             authorization_id: Some(session.session_id),
         },
     ))
@@ -1289,7 +1290,7 @@ async fn codex_edited_draft_checks_saved_credentials_without_updating_provider()
                 options: BTreeMap::new(),
                 credentials: BTreeMap::new(),
             }),
-            use_proxy: Some(false),
+            proxy_mode: Some("none".into()),
             authorization_id: None,
         },
     ))
@@ -2061,8 +2062,7 @@ async fn guard_save_after_suspension_submission_gets_successor_evidence() -> any
     // Exercise the production SQLite provider repository while retaining an
     // independently gateable memory sample store for the publication boundary.
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let mut gateway = Gateway::from_storage_with_vendor_network(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
@@ -2314,7 +2314,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 protocol: Some("fixture-management".into()),
                 options: BTreeMap::from([("workspace".into(), json!("schedule-workspace"))]),
                 credentials: BTreeMap::new(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -2363,7 +2363,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 vendor_options: BTreeMap::from([("workspace".into(), json!("schedule-workspace"))])
                     .into_iter()
                     .collect(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -2859,7 +2859,7 @@ async fn devin_manual_input_without_a_code_is_rejected_before_any_exchange() -> 
                 protocol: Some("devin-connect".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -3158,7 +3158,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             " rt-codex-1 ".into(),
         )
@@ -3181,7 +3181,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -3206,7 +3206,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-codex-2".into(),
         )
@@ -3336,7 +3336,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 protocol: Some("anthropic-messages".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-claude".into(),
         )
@@ -3357,7 +3357,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -3387,7 +3387,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 protocol: Some("google-gemini".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-antigravity".into(),
         )
@@ -3408,7 +3408,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -3434,7 +3434,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-grok".into(),
         )
@@ -3455,7 +3455,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -3479,7 +3479,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 protocol: Some("devin-connect".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-devin".into(),
         )
@@ -3500,7 +3500,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await?;
@@ -3544,7 +3544,7 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "   ".into(),
         )
@@ -3567,7 +3567,7 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "bad\ntoken".into(),
         )
@@ -3590,7 +3590,7 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
                 protocol: Some("kiro-generate-assistant-response-oauth".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-kiro".into(),
         )
@@ -3613,7 +3613,7 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
                 protocol: Some("open-responses".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             "rt-revoked".into(),
         )
@@ -3621,6 +3621,200 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
         .expect_err("invalid_grant must fail");
     assert!(upstream_err.to_string().contains("AUTH_EXCHANGE_REJECTED"));
     assert!(gateway.auth_sessions.read().await.is_empty());
+
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_effort_and_unknown_status()
+-> anyhow::Result<()> {
+    use crate::db::models::{CreateRoute, CreateTarget, RoutePurpose};
+    use crate::provider_models::ProviderModelPresence;
+    use crate::thinking::{
+        ThinkingLevelMapping, ThinkingMappingSource, mapping_control,
+        resolve_runtime_thinking_level,
+    };
+    use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_calls = Arc::clone(&calls);
+    let server = local_tls_server(3, move |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models");
+        match server_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => LocalResponse::json(json!({
+                "data": [
+                    {
+                        "id": "gpt-6.2-sol",
+                        "status": "active",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+                    },
+                    { "id": "gpt-5.4" }
+                ]
+            })),
+            // 模拟订阅降级后模型从上游清单短暂消失。
+            1 => LocalResponse::json(json!({
+                "data": [{ "id": "gpt-5.4" }]
+            })),
+            // 模拟恢复订阅且插件升级后收窄 reasoning_efforts（移除 ultra），同时带有大写 status。
+            2 => LocalResponse::json(json!({
+                "data": [
+                    {
+                        "id": "gpt-6.2-sol",
+                        "status": "BETA",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
+                    },
+                    { "id": "gpt-5.4" }
+                ]
+            })),
+            _ => unreachable!("unexpected discovery request"),
+        }
+    })
+    .await?;
+
+    let (_directory, gateway) = gateway_for(&server, &[]).await?;
+    let provider = create_vendor_provider(
+        &gateway,
+        "Narrowed effort recovery",
+        "custom",
+        "default",
+        "open-responses",
+        "https://api.deepseek.com",
+        ProviderCredentialInput::ApiKey {
+            value: "sync-recovery-secret".into(),
+        },
+    )
+    .await?;
+
+    let first = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(first.added, 2);
+    let initial_model = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gpt-6.2-sol")
+        .await?;
+    assert_eq!(initial_model.metadata.status, None);
+
+    // 绑定路由并在旧规格下写入 Overridden 映射 effort("ultra")。
+    gateway
+        .admin()
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "gpt-6.2-sol-route".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                model: "gpt-6.2-sol".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                config_mode: None,
+                thinking_level_map: vec![ThinkingLevelMapping {
+                    level: ThinkingLevel::Max,
+                    control: TargetThinkingControl::Effort {
+                        value: "ultra".into(),
+                    },
+                    source: ThinkingMappingSource::Overridden,
+                }],
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+
+    let dropped = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(dropped.missing, 1);
+    assert!(
+        !gateway
+            .admin()
+            .get_provider_model(&provider.id, "gpt-6.2-sol")
+            .await?
+            .available
+    );
+    assert_eq!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "gpt-6.2-sol")
+            .await?
+            .expect("missing provider model")
+            .presence,
+        ProviderModelPresence::Missing
+    );
+
+    // 恢复后即使 Route 保留旧的 Overridden ultra，模型同步仍须成功并恢复 present。
+    let restored = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(restored.restored, 1);
+    assert_eq!(restored.specification_updated, 1);
+
+    let after_model = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gpt-6.2-sol")
+        .await?;
+    assert!(after_model.available);
+    assert_eq!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "gpt-6.2-sol")
+            .await?
+            .expect("restored provider model")
+            .presence,
+        ProviderModelPresence::Present
+    );
+    assert_eq!(after_model.metadata.status.as_deref(), Some("beta"));
+    assert_eq!(
+        after_model.metadata.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ][..]
+        )
+    );
+
+    let route = gateway.admin().get_model("gpt-6.2-sol-route").await?;
+    let map = &route.targets[0].thinking_level_map;
+    // Overridden 行原样保留；Generated 行按新规格刷新；运行期跳过失效 Overridden 并安全 clamp。
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Max),
+        Some(&TargetThinkingControl::Effort {
+            value: "ultra".into()
+        })
+    );
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Off),
+        Some(&TargetThinkingControl::Hidden)
+    );
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Xhigh),
+        Some(&TargetThinkingControl::Effort {
+            value: "xhigh".into()
+        })
+    );
+    assert_eq!(
+        resolve_runtime_thinking_level(
+            map,
+            ThinkingLevel::Max,
+            &after_model.metadata,
+            Some("open-responses"),
+        ),
+        Some((
+            ThinkingLevel::Xhigh,
+            &TargetThinkingControl::Effort {
+                value: "xhigh".into()
+            }
+        ))
+    );
 
     gateway.shutdown().await;
     server.task.await??;

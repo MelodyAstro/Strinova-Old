@@ -65,14 +65,28 @@ CREATE FUNCTION public.native_compaction_sources_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.source_id <> OLD.record_id THEN
-        PERFORM 1 FROM native_compactions WHERE id = OLD.source_id FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (SELECT 1 FROM native_compaction_sources WHERE source_id = OLD.source_id) THEN
-            INSERT INTO native_compaction_gc(record_id) VALUES (OLD.source_id)
-            ON CONFLICT (record_id) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE source_id <> record_id) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM native_compactions c
+    WHERE c.id IN (
+        SELECT DISTINCT source_id FROM old_rows WHERE source_id <> record_id
+    )
+    ORDER BY c.id
+    FOR NO KEY UPDATE;
+
+    INSERT INTO native_compaction_gc(record_id)
+    SELECT c.id
+    FROM native_compactions c
+    WHERE c.id IN (
+        SELECT DISTINCT source_id FROM old_rows WHERE source_id <> record_id
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM native_compaction_sources r WHERE r.source_id = c.id
+      )
+    ON CONFLICT (record_id) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -84,18 +98,32 @@ CREATE FUNCTION public.native_compactions_release_source_node() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.source_generation_id IS NOT NULL THEN
-        PERFORM 1 FROM turn_nodes WHERE id = OLD.source_generation_id FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (
-            SELECT 1 FROM native_compactions c
-            WHERE c.source_generation_id = OLD.source_generation_id
-        ) THEN
-            INSERT INTO turn_node_gc(node_pk)
-            SELECT n.node_pk FROM turn_nodes n WHERE n.id = OLD.source_generation_id
-            ON CONFLICT (node_pk) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE source_generation_id IS NOT NULL) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM turn_nodes n
+    WHERE n.id IN (
+        SELECT DISTINCT source_generation_id
+        FROM old_rows
+        WHERE source_generation_id IS NOT NULL
+    )
+    ORDER BY n.node_pk
+    FOR NO KEY UPDATE;
+
+    INSERT INTO turn_node_gc(node_pk)
+    SELECT n.node_pk
+    FROM turn_nodes n
+    WHERE n.id IN (
+        SELECT DISTINCT source_generation_id
+        FROM old_rows
+        WHERE source_generation_id IS NOT NULL
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM native_compactions c WHERE c.source_generation_id = n.id
+      )
+    ON CONFLICT (node_pk) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -107,12 +135,21 @@ CREATE FUNCTION public.public_tool_executions_release_marker() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM history_markers WHERE reference = OLD.marker_reference FOR NO KEY UPDATE;
-    IF FOUND THEN
-        INSERT INTO history_marker_gc(reference) VALUES (OLD.marker_reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT marker_reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO history_marker_gc(reference)
+    SELECT m.reference
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT marker_reference FROM old_rows)
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1158,12 +1195,24 @@ CREATE FUNCTION public.turn_node_compactions_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM native_compactions WHERE id = OLD.record_id FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_compactions WHERE record_id = OLD.record_id) THEN
-        INSERT INTO native_compaction_gc(record_id) VALUES (OLD.record_id)
-        ON CONFLICT (record_id) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM native_compactions c
+    WHERE c.id IN (SELECT DISTINCT record_id FROM old_rows)
+    ORDER BY c.id
+    FOR NO KEY UPDATE;
+
+    INSERT INTO native_compaction_gc(record_id)
+    SELECT c.id
+    FROM native_compactions c
+    WHERE c.id IN (SELECT DISTINCT record_id FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_compactions r WHERE r.record_id = c.id
+      )
+    ON CONFLICT (record_id) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1175,12 +1224,24 @@ CREATE FUNCTION public.turn_node_markers_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM history_markers WHERE reference = OLD.reference FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_markers WHERE reference = OLD.reference) THEN
-        INSERT INTO history_marker_gc(reference) VALUES (OLD.reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO history_marker_gc(reference)
+    SELECT m.reference
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_markers r WHERE r.reference = m.reference
+      )
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1192,12 +1253,24 @@ CREATE FUNCTION public.turn_node_redaction_mappings_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM reversible_redaction_mappings WHERE reference = OLD.reference FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_redaction_mappings WHERE reference = OLD.reference) THEN
-        INSERT INTO redaction_mapping_gc(reference) VALUES (OLD.reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM reversible_redaction_mappings m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO redaction_mapping_gc(reference)
+    SELECT m.reference
+    FROM reversible_redaction_mappings m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_redaction_mappings r WHERE r.reference = m.reference
+      )
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1209,14 +1282,28 @@ CREATE FUNCTION public.turn_nodes_release_parent() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.parent_pk IS NOT NULL THEN
-        PERFORM 1 FROM turn_nodes WHERE node_pk = OLD.parent_pk FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_nodes WHERE parent_pk = OLD.parent_pk) THEN
-            INSERT INTO turn_node_gc(node_pk) VALUES (OLD.parent_pk)
-            ON CONFLICT (node_pk) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE parent_pk IS NOT NULL) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM turn_nodes p
+    WHERE p.node_pk IN (
+        SELECT DISTINCT parent_pk FROM old_rows WHERE parent_pk IS NOT NULL
+    )
+    ORDER BY p.node_pk
+    FOR NO KEY UPDATE;
+
+    INSERT INTO turn_node_gc(node_pk)
+    SELECT p.node_pk
+    FROM turn_nodes p
+    WHERE p.node_pk IN (
+        SELECT DISTINCT parent_pk FROM old_rows WHERE parent_pk IS NOT NULL
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_nodes c WHERE c.parent_pk = p.node_pk
+      )
+    ON CONFLICT (node_pk) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1322,6 +1409,7 @@ CREATE TABLE public.api_keys (
     rpm_limit integer,
     spend_limit_nanos bigint,
     transparent_injections jsonb DEFAULT '[]'::jsonb NOT NULL,
+    allow_all_models boolean DEFAULT true NOT NULL,
     CONSTRAINT api_keys_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT api_keys_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0))),
     CONSTRAINT api_keys_transparent_injections_check CHECK ((jsonb_typeof(transparent_injections) = 'array'::text))
@@ -1664,6 +1752,8 @@ CREATE TABLE public.model_backends (
     target_retry_budget integer DEFAULT 5 NOT NULL,
     target_cooldown_ms bigint DEFAULT 120000 NOT NULL,
     enabled boolean DEFAULT true NOT NULL,
+    config_mode text DEFAULT 'shared'::text NOT NULL,
+    CONSTRAINT model_backends_config_mode_contract CHECK ((config_mode = ANY (ARRAY['shared'::text, 'custom'::text]))),
     CONSTRAINT model_backends_cooldown_contract CHECK ((target_cooldown_ms >= 0)),
     CONSTRAINT model_backends_first_token_timeout_contract CHECK ((first_token_timeout_ms >= 0)),
     CONSTRAINT model_backends_model_nonblank CHECK ((btrim(model) <> ''::text)),
@@ -1818,6 +1908,19 @@ CREATE TABLE public.observation_blocks (
     envelope bytea,
     CONSTRAINT observation_blocks_channel_check CHECK ((channel = ANY (ARRAY['thinking'::text, 'visible'::text]))),
     CONSTRAINT observation_blocks_item_ordinal_check CHECK ((item_ordinal >= 0))
+);
+
+
+--
+-- Name: observation_delivered_markers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.observation_delivered_markers (
+    principal text NOT NULL,
+    marker_reference text NOT NULL,
+    run_id text NOT NULL,
+    interaction_id text NOT NULL,
+    expires_at bigint NOT NULL
 );
 
 
@@ -2142,7 +2245,6 @@ CREATE TABLE public.providers (
     access_token text,
     refresh_token text,
     expires_at timestamp with time zone,
-    use_proxy boolean DEFAULT false NOT NULL,
     last_test_success boolean,
     last_test_at timestamp with time zone,
     is_enabled boolean DEFAULT true NOT NULL,
@@ -2154,9 +2256,11 @@ CREATE TABLE public.providers (
     credential_status text DEFAULT 'ok'::text NOT NULL,
     credential_invalid_at timestamp with time zone,
     revision bigint DEFAULT 0 NOT NULL,
+    proxy_mode text DEFAULT 'system'::text NOT NULL,
     CONSTRAINT providers_adapter_credentials_contract CHECK (((adapter_credentials IS NOT NULL) AND (jsonb_typeof((adapter_credentials)::jsonb) = 'object'::text))),
     CONSTRAINT providers_auth_mode_check CHECK ((auth_mode = ANY (ARRAY['apikey'::text, 'oauth'::text]))),
     CONSTRAINT providers_credential_status_check CHECK ((credential_status = ANY (ARRAY['ok'::text, 'invalid'::text]))),
+    CONSTRAINT providers_proxy_mode_check CHECK ((length(btrim(proxy_mode)) > 0)),
     CONSTRAINT providers_vendor_options_contract CHECK (((vendor_options IS NOT NULL) AND (jsonb_typeof((vendor_options)::jsonb) = 'object'::text)))
 );
 
@@ -3528,7 +3632,8 @@ CREATE TABLE public.vendor_atomic_checkpoints (
     lease_id text NOT NULL,
     created_at_ms bigint NOT NULL,
     boundary_head text,
-    model_turn_cursor text
+    model_turn_cursor text,
+    fork_count bigint DEFAULT 0 NOT NULL
 );
 
 
@@ -3587,7 +3692,8 @@ CREATE TABLE public.vendor_atomic_lineages (
     created_at_ms bigint NOT NULL,
     history_epoch bigint DEFAULT 0 NOT NULL,
     boundary_head text,
-    model_turn_cursor text
+    model_turn_cursor text,
+    branched boolean DEFAULT false NOT NULL
 );
 
 
@@ -3722,11 +3828,12 @@ CREATE TABLE public.web_providers (
     last_test_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    use_proxy boolean DEFAULT false NOT NULL,
     config_json jsonb,
+    proxy_mode text DEFAULT 'system'::text NOT NULL,
     CONSTRAINT web_providers_api_key_check CHECK (((api_key IS NULL) OR (length(TRIM(BOTH FROM api_key)) > 0))),
     CONSTRAINT web_providers_config_json_check CHECK (((config_json IS NULL) OR (jsonb_typeof(config_json) = 'object'::text))),
-    CONSTRAINT web_providers_kind_check CHECK ((length(TRIM(BOTH FROM kind)) > 0))
+    CONSTRAINT web_providers_kind_check CHECK ((length(TRIM(BOTH FROM kind)) > 0)),
+    CONSTRAINT web_providers_proxy_mode_check CHECK ((length(btrim(proxy_mode)) > 0))
 );
 
 
@@ -4064,6 +4171,14 @@ ALTER TABLE ONLY public.native_compactions
 
 ALTER TABLE ONLY public.observation_blocks
     ADD CONSTRAINT observation_blocks_pkey PRIMARY KEY (sequence);
+
+
+--
+-- Name: observation_delivered_markers observation_delivered_markers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_pkey PRIMARY KEY (principal, marker_reference, run_id);
 
 
 --
@@ -4918,6 +5033,27 @@ CREATE INDEX observation_blocks_run_idx ON public.observation_blocks USING btree
 
 
 --
+-- Name: observation_delivered_markers_expiry_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_expiry_idx ON public.observation_delivered_markers USING btree (expires_at);
+
+
+--
+-- Name: observation_delivered_markers_interaction_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_interaction_idx ON public.observation_delivered_markers USING btree (interaction_id);
+
+
+--
+-- Name: observation_delivered_markers_run_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_run_idx ON public.observation_delivered_markers USING btree (run_id);
+
+
+--
 -- Name: observation_event_contents_content_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5285,21 +5421,21 @@ CREATE TRIGGER api_key_spend_credit AFTER INSERT OR UPDATE OF billing_state ON p
 -- Name: native_compaction_sources native_compaction_sources_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER native_compaction_sources_release AFTER DELETE ON public.native_compaction_sources FOR EACH ROW EXECUTE FUNCTION public.native_compaction_sources_release();
+CREATE TRIGGER native_compaction_sources_release AFTER DELETE ON public.native_compaction_sources REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.native_compaction_sources_release();
 
 
 --
 -- Name: native_compactions native_compactions_release_source_node; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER native_compactions_release_source_node AFTER DELETE ON public.native_compactions FOR EACH ROW EXECUTE FUNCTION public.native_compactions_release_source_node();
+CREATE TRIGGER native_compactions_release_source_node AFTER DELETE ON public.native_compactions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.native_compactions_release_source_node();
 
 
 --
 -- Name: public_tool_executions public_tool_executions_release_marker; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.public_tool_executions FOR EACH ROW EXECUTE FUNCTION public.public_tool_executions_release_marker();
+CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.public_tool_executions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.public_tool_executions_release_marker();
 
 
 --
@@ -5390,28 +5526,28 @@ CREATE TRIGGER stats_usage_turn_update AFTER UPDATE OF id, route_id, model_displ
 -- Name: turn_node_compactions turn_node_compactions_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_compactions_release AFTER DELETE ON public.turn_node_compactions FOR EACH ROW EXECUTE FUNCTION public.turn_node_compactions_release();
+CREATE TRIGGER turn_node_compactions_release AFTER DELETE ON public.turn_node_compactions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_compactions_release();
 
 
 --
 -- Name: turn_node_markers turn_node_markers_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_markers_release AFTER DELETE ON public.turn_node_markers FOR EACH ROW EXECUTE FUNCTION public.turn_node_markers_release();
+CREATE TRIGGER turn_node_markers_release AFTER DELETE ON public.turn_node_markers REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_markers_release();
 
 
 --
 -- Name: turn_node_redaction_mappings turn_node_redaction_mappings_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON public.turn_node_redaction_mappings FOR EACH ROW EXECUTE FUNCTION public.turn_node_redaction_mappings_release();
+CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON public.turn_node_redaction_mappings REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_redaction_mappings_release();
 
 
 --
 -- Name: turn_nodes turn_nodes_release_parent; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_nodes_release_parent AFTER DELETE ON public.turn_nodes FOR EACH ROW EXECUTE FUNCTION public.turn_nodes_release_parent();
+CREATE TRIGGER turn_nodes_release_parent AFTER DELETE ON public.turn_nodes REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_nodes_release_parent();
 
 
 --
@@ -5700,6 +5836,22 @@ ALTER TABLE ONLY public.observation_blocks
 
 ALTER TABLE ONLY public.observation_blocks
     ADD CONSTRAINT observation_blocks_sequence_fkey FOREIGN KEY (sequence) REFERENCES public.observation_events(sequence) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_delivered_markers observation_delivered_markers_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_interaction_id_fkey FOREIGN KEY (interaction_id) REFERENCES public.interaction_observations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_delivered_markers observation_delivered_markers_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.inference_run_observations(id) ON DELETE CASCADE;
 
 
 --

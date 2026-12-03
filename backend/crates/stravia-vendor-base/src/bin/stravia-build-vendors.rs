@@ -60,10 +60,21 @@ fn main() -> anyhow::Result<()> {
     let guest_target = root.join("target/vendor-guest-build");
     fs::create_dir_all(&output)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut records = Vec::with_capacity(components.len());
-    // 每个组件独立构建，避免选择集合改变依赖 feature 并集与组件内容。
-    for &(vendor_id, package) in components {
-        if only.is_some_and(|names| !names.split(',').any(|name| name == vendor_id)) {
+    let selected: Vec<(&str, &str)> = components
+        .iter()
+        .copied()
+        .filter(|&(vendor_id, _)| {
+            only.is_none_or(|names| names.split(',').any(|name| name == vendor_id))
+        })
+        .collect();
+    // base 必须与单独执行 build:vendors 时保持相同的 Cargo feature 图，避免与其余插件一起编译时
+    // 发生工作区依赖 feature 合并（如 uuid v4/v5/v7），导致内置摘要与 target/vendor-plugins-all 不一致。
+    let (base_packages, extra_packages): (Vec<_>, Vec<_>) = selected
+        .iter()
+        .copied()
+        .partition(|&(vendor_id, _)| vendor_id == "base");
+    for batch in [&base_packages, &extra_packages] {
+        if batch.is_empty() {
             continue;
         }
         let mut command = Command::new(&cargo);
@@ -81,12 +92,17 @@ fn main() -> anyhow::Result<()> {
             .arg(&guest_target)
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS");
-        command.args(["--package", package]);
+        for &(_, package) in batch {
+            command.args(["--package", package]);
+        }
         let status = command
             .status()
             .context("cannot start vendor component build")?;
         ensure!(status.success(), "vendor component build failed");
+    }
 
+    let mut records = Vec::with_capacity(selected.len());
+    for &(vendor_id, package) in &selected {
         let source = guest_target
             .join("wasm32-wasip2/release")
             .join(format!("{}.wasm", package.replace('-', "_")));

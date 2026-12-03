@@ -243,21 +243,30 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
                 .max_connections(1)
                 .connect(&url)
                 .await?;
-            let migrations = sqlx::migrate!("../../crates/stravia-core/migrations/postgres");
-            let prefix = sqlx::migrate::Migrator::with_migrations(
-                migrations
-                    .iter()
-                    .filter(|m| m.version <= last_migration)
-                    .cloned()
-                    .collect(),
-            );
-            if matches!(
-                fixture,
-                "shared-content-history" | "legacy-credential-mappings"
-            ) {
-                stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+            if stravia_core::test_support::is_shared_test_cache_active() {
+                stravia_core::test_support::seed_postgres_schema_through(
+                    &pool,
+                    &url,
+                    last_migration,
+                )
+                .await?;
             } else {
-                prefix.run(pool.migration_pool()).await?;
+                let migrations = sqlx::migrate!("../../crates/stravia-core/migrations/postgres");
+                let prefix = sqlx::migrate::Migrator::with_migrations(
+                    migrations
+                        .iter()
+                        .filter(|m| m.version <= last_migration)
+                        .cloned()
+                        .collect(),
+                );
+                if matches!(
+                    fixture,
+                    "shared-content-history" | "legacy-credential-mappings"
+                ) {
+                    stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+                } else {
+                    prefix.run(pool.migration_pool()).await?;
+                }
             }
             if fixture == "retained" {
                 sqlx::raw_sql(RETAINED_USAGE_FIXTURE).execute(&pool).await?;
@@ -543,9 +552,9 @@ async fn main() -> anyhow::Result<()> {
             pool.close().await;
 
             let url_with_schema = if pg_url.contains('?') {
-                format!("{pg_url}&options=-csearch_path%3D{schema}")
+                format!("{pg_url}&options=-csearch_path%3D{schema}%20-csynchronous_commit%3Doff")
             } else {
-                format!("{pg_url}?options=-csearch_path%3D{schema}")
+                format!("{pg_url}?options=-csearch_path%3D{schema}%20-csynchronous_commit%3Doff")
             };
             config.storage.backend = StorageBackendKind::Postgres;
             config.storage.postgres = SqlStorageConfig {
@@ -573,7 +582,7 @@ async fn main() -> anyhow::Result<()> {
                 value: "dummy".to_string(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
     admin
@@ -605,6 +614,7 @@ async fn main() -> anyhow::Result<()> {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -621,9 +631,64 @@ async fn main() -> anyhow::Result<()> {
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
             expires_at: None,
+            allow_all_models: Some(false),
             model_ids: vec![route.id.clone().into()],
             spend_limit: None,
         })
+        .await?;
+
+    ensure!(
+        !api_key.allow_all_models && api_key.model_ids == [&*route.id],
+        "explicit model bindings start restricted"
+    );
+    let zero_model_key = admin
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: format!("{backend}-zero-model-key"),
+            rpm_limit: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            expires_at: None,
+            allow_all_models: Some(false),
+            model_ids: Vec::new(),
+            spend_limit: None,
+        })
+        .await?;
+    ensure!(
+        !zero_model_key.allow_all_models && zero_model_key.model_ids.is_empty(),
+        "restricted empty model_ids must persist as allow_all_models=false"
+    );
+    let auth = gw.storage.auth().context("auth store")?;
+    ensure!(
+        !auth
+            .model_access_allowed(&zero_model_key.id, &route.id)
+            .await?,
+        "restricted key with zero models must deny route access"
+    );
+    admin.delete_api_key(&zero_model_key.id).await?;
+    let widened_key = admin
+        .update_api_key(
+            &api_key.id,
+            serde_json::from_value(serde_json::json!({ "allow_all_models": true }))?,
+        )
+        .await?;
+    ensure!(
+        widened_key.allow_all_models && widened_key.model_ids.is_empty(),
+        "enabling allow_all_models clears explicit bindings"
+    );
+    ensure!(
+        auth.model_access_allowed(&api_key.id, &route.id).await?,
+        "allow_all_models grants route access"
+    );
+    admin
+        .update_api_key(
+            &api_key.id,
+            serde_json::from_value(serde_json::json!({
+                "allow_all_models": false,
+                "model_ids": [route.id]
+            }))?,
+        )
         .await?;
 
     ensure!(
@@ -746,6 +811,7 @@ async fn main() -> anyhow::Result<()> {
                 first_token_timeout_ms: Some(60_000),
                 target_retry_budget: Some(5),
                 target_cooldown_ms: Some(120_000),
+                config_mode: None,
                 thinking_level_map: vec![],
             }]),
             billing: None,

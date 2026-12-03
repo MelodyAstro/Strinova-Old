@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { snapshot } from '$app/navigation'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { onMount } from 'svelte'
 import { useQueryClient } from '@tanstack/svelte-query'
@@ -59,6 +60,7 @@ import * as Tabs from '#lib/components/ui/tabs/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import { cn } from '#lib/utils.js'
+import { isPlainObject, parseEnum, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
 interface VisibleProvider extends ProviderAllowanceReadEntry {
   allowances: Allowance[]
@@ -71,17 +73,50 @@ interface VisibleAllowance {
 
 type AllowanceValueMode = 'remaining' | 'used'
 
+interface AllowancesSnapshot {
+  searchQuery: string
+  catalogFilter: string
+  conditionFilter: 'all' | AllowanceCondition
+  freshnessFilter: 'all' | ProviderAllowanceStatus
+  expandedProviderIds: string[]
+}
+
+interface AllowancesPersistedFilters {
+  searchQuery: string
+  catalogFilter: string
+  conditionFilter: 'all' | AllowanceCondition
+  freshnessFilter: 'all' | ProviderAllowanceStatus
+}
+
 // 仅是本机展示偏好，不进入管理面配置
 const VALUE_MODE_STORAGE_KEY = 'stravia:allowances:value-mode'
+const FILTERS_STORAGE_KEY = 'stravia:allowances:filters-v1'
+const CONDITION_FILTERS = ['all', 'normal', 'tight', 'exhausted'] as const
+const FRESHNESS_FILTERS = ['all', 'fresh', 'stale', 'error'] as const
 const TIMELINE_PREVIEW_LIMIT = 10
 const TIMELINE_PREVIEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 
+function parseAllowancesFilters(value: unknown): Partial<AllowancesPersistedFilters> | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: Partial<AllowancesPersistedFilters> = {}
+  const searchQuery = parseString(value.searchQuery)
+  if (searchQuery !== undefined) parsed.searchQuery = searchQuery
+  const catalogFilter = parseString(value.catalogFilter)
+  if (catalogFilter) parsed.catalogFilter = catalogFilter
+  const conditionFilter = parseEnum(value.conditionFilter, CONDITION_FILTERS)
+  if (conditionFilter !== undefined) parsed.conditionFilter = conditionFilter
+  const freshnessFilter = parseEnum(value.freshnessFilter, FRESHNESS_FILTERS)
+  if (freshnessFilter !== undefined) parsed.freshnessFilter = freshnessFilter
+  return parsed
+}
+
+const storedFilters = readViewState(FILTERS_STORAGE_KEY, parseAllowancesFilters)
 const reading = new ProviderAllowanceRead(useQueryClient(), { providers: admin.providers.list, ...admin.allowances })
 const readState = $derived(reading.snapshot)
-let searchQuery = $state('')
-let catalogFilter = $state('all')
-let conditionFilter = $state<'all' | AllowanceCondition>('all')
-let freshnessFilter = $state<'all' | ProviderAllowanceStatus>('all')
+let searchQuery = $state(storedFilters?.searchQuery ?? '')
+let catalogFilter = $state(storedFilters?.catalogFilter ?? 'all')
+let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditionFilter ?? 'all')
+let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
 let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedProviderIds = new SvelteSet<string>()
 let timelineExpanded = $state(false)
@@ -89,6 +124,36 @@ let exhaustedOpen = $state(false)
 let willExhaustOpen = $state(false)
 let hoveredAllowanceId = $state<string | null>(null)
 let focusedAllowanceId = $state<string | null>(null)
+
+snapshot<AllowancesSnapshot>({
+  id: 'allowances',
+  capture: () => ({
+    searchQuery,
+    catalogFilter,
+    conditionFilter,
+    freshnessFilter,
+    expandedProviderIds: [...expandedProviderIds],
+  }),
+  restore: (value) => {
+    searchQuery = value.searchQuery
+    catalogFilter = value.catalogFilter
+    conditionFilter = value.conditionFilter
+    freshnessFilter = value.freshnessFilter
+    expandedProviderIds.clear()
+    for (const providerId of value.expandedProviderIds) {
+      expandedProviderIds.add(providerId)
+    }
+  },
+})
+
+$effect(() => {
+  writeViewState<AllowancesPersistedFilters>(FILTERS_STORAGE_KEY, {
+    searchQuery,
+    catalogFilter,
+    conditionFilter,
+    freshnessFilter,
+  })
+})
 
 onMount(() => {
   if (localStorage.getItem(VALUE_MODE_STORAGE_KEY) === 'used') valueMode = 'used'
@@ -584,8 +649,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         {m.allowances_load_failed()}
       </span>
       {#if provider.canRetry}
-        <Button variant="outline" size="sm" onclick={() => reading.retryProvider(providerId)}
-          >{m.common_retry()}</Button>
+        <Button variant="outline" size="sm" onclick={() => reading.retryProvider(providerId)}>
+          {m.common_retry()}
+        </Button>
       {/if}
     </div>
   {:else if provider.allowances.length > 0}
@@ -608,8 +674,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               ? 'grid min-w-0 gap-1'
               : 'flex min-w-0 items-start justify-between gap-3'}>
             <span class="flex min-w-0 items-center gap-1 text-xs leading-4 text-muted-foreground">
-              <span class="line-clamp-2 break-words" title={allowanceLabel(allowance)}
-                >{allowanceLabel(allowance)}</span>
+              <span class="line-clamp-2 break-words" title={allowanceLabel(allowance)}>
+                {allowanceLabel(allowance)}
+              </span>
               {#if provider.snapshot?.guard_supported && allowance.guarded}
                 <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
                 <span class="sr-only">{m.allowances_guard_enabled()}</span>
@@ -644,12 +711,13 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
       </Alert.Description>
     </Alert.Root>
   {:else if snapshot?.error}
-    <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status"
-      ><Alert.Description
-        >{snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{allowanceErrorMessage(
+    <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status">
+      <Alert.Description>
+        {snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{allowanceErrorMessage(
           snapshot.error.category,
-        )}</Alert.Description
-      ></Alert.Root>
+        )}
+      </Alert.Description>
+    </Alert.Root>
   {/if}
   {#if snapshot?.missing_guarded_keys?.length}
     <Alert.Root variant="warning">
@@ -663,26 +731,27 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               size="sm"
               disabled={!provider.canSaveGuards}
               aria-busy={provider.savingGuards}
-              onclick={() => reading.setGuard(snapshot.provider_id, key, false)}
-              >{#if provider.savingGuards}<Spinner
-                  aria-hidden="true" />{m.allowances_guard_saving()}{:else}{m.allowances_remove_guard({
-                  key,
-                })}{/if}</Button>
+              onclick={() => reading.setGuard(snapshot.provider_id, key, false)}>
+              {#if provider.savingGuards}<Spinner
+                  aria-hidden="true" />{m.allowances_guard_saving()}{:else}{m.allowances_remove_guard({ key })}{/if}
+            </Button>
           </div>
         {/each}
       </Alert.Description>
     </Alert.Root>
   {/if}
   {#if provider.refreshError != null}
-    <Alert.Root variant="warning" role="status"
-      ><Alert.Description>
+    <Alert.Root variant="warning" role="status">
+      <Alert.Description>
         {m.allowances_guard_refresh_failed()}
         {localizeBackendErrorMessage(provider.refreshError)}
-      </Alert.Description></Alert.Root>
+      </Alert.Description>
+    </Alert.Root>
   {/if}
   {#if provider.guardError != null}
-    <Alert.Root variant="destructive"
-      ><Alert.Description>{localizeBackendErrorMessage(provider.guardError)}</Alert.Description></Alert.Root>
+    <Alert.Root variant="destructive">
+      <Alert.Description>{localizeBackendErrorMessage(provider.guardError)}</Alert.Description>
+    </Alert.Root>
   {/if}
 {/snippet}
 
@@ -863,7 +932,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                   {#if snapshot.plan_label}
                     <span
                       data-testid={`allowance-plan-${providerId}`}
-                      aria-label={m.allowances_plan({ plan: snapshot.plan_label })}>{snapshot.plan_label}</span>
+                      aria-label={m.allowances_plan({ plan: snapshot.plan_label })}>
+                      {snapshot.plan_label}
+                    </span>
                   {/if}
                 </div>
                 {#if snapshot?.resets && snapshot.resets.grants.length > 0}
@@ -884,25 +955,27 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 <AlertDialog.Root>
                   <AlertDialog.Trigger
                     disabled={!provider.canReset || provider.resetting}
-                    class={buttonVariants({ variant: 'outline', size: 'sm' })}
-                    >{m.allowances_grant_retry()}</AlertDialog.Trigger>
+                    class={buttonVariants({ variant: 'outline', size: 'sm' })}>
+                    {m.allowances_grant_retry()}
+                  </AlertDialog.Trigger>
                   <AlertDialog.Content
                     onOpenAutoFocus={(event: Event) => {
                       event.preventDefault()
                       document.getElementById(`allowance-retry-cancel-${providerId}`)?.focus()
                     }}>
                     <AlertDialog.Header>
-                      <AlertDialog.Title
-                        >{m.allowances_grant_retry_title({
-                          provider: provider.target.provider_name,
-                        })}</AlertDialog.Title>
+                      <AlertDialog.Title>
+                        {m.allowances_grant_retry_title({ provider: provider.target.provider_name })}
+                      </AlertDialog.Title>
                       <AlertDialog.Description>{m.allowances_grant_retry_description()}</AlertDialog.Description>
                     </AlertDialog.Header>
                     <AlertDialog.Footer>
-                      <AlertDialog.Cancel id={`allowance-retry-cancel-${providerId}`}
-                        >{m.allowances_grant_cancel()}</AlertDialog.Cancel>
-                      <AlertDialog.Action variant="destructive" onclick={() => resetGrant(provider, pendingGrantId)}
-                        >{m.allowances_grant_retry()}</AlertDialog.Action>
+                      <AlertDialog.Cancel id={`allowance-retry-cancel-${providerId}`}>
+                        {m.allowances_grant_cancel()}
+                      </AlertDialog.Cancel>
+                      <AlertDialog.Action variant="destructive" onclick={() => resetGrant(provider, pendingGrantId)}>
+                        {m.allowances_grant_retry()}
+                      </AlertDialog.Action>
                     </AlertDialog.Footer>
                   </AlertDialog.Content>
                 </AlertDialog.Root>
@@ -973,19 +1046,25 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                                 document.getElementById(`allowance-reset-cancel-${providerId}-${grant.id}`)?.focus()
                               }}>
                               <AlertDialog.Header>
-                                <AlertDialog.Title
-                                  >{m.allowances_grant_confirm_title({
+                                <AlertDialog.Title>
+                                  {m.allowances_grant_confirm_title({
                                     provider: provider.target.provider_name,
                                     grant: grant.label,
-                                  })}</AlertDialog.Title>
-                                <AlertDialog.Description
-                                  >{m.allowances_grant_confirm_description()}</AlertDialog.Description>
+                                  })}
+                                </AlertDialog.Title>
+                                <AlertDialog.Description>
+                                  {m.allowances_grant_confirm_description()}
+                                </AlertDialog.Description>
                               </AlertDialog.Header>
                               <AlertDialog.Footer>
-                                <AlertDialog.Cancel id={`allowance-reset-cancel-${providerId}-${grant.id}`}
-                                  >{m.allowances_grant_cancel()}</AlertDialog.Cancel>
-                                <AlertDialog.Action variant="destructive" onclick={() => resetGrant(provider, grant.id)}
-                                  >{m.allowances_grant_confirm()}</AlertDialog.Action>
+                                <AlertDialog.Cancel id={`allowance-reset-cancel-${providerId}-${grant.id}`}>
+                                  {m.allowances_grant_cancel()}
+                                </AlertDialog.Cancel>
+                                <AlertDialog.Action
+                                  variant="destructive"
+                                  onclick={() => resetGrant(provider, grant.id)}>
+                                  {m.allowances_grant_confirm()}
+                                </AlertDialog.Action>
                               </AlertDialog.Footer>
                             </AlertDialog.Content>
                           </AlertDialog.Root>
@@ -1082,14 +1161,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
       retrying={readState.fetching} />
   {:else if !hasEntries}
     <section class="route-section">
-      <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10"
-        ><Empty.Header
-          ><Empty.Media variant="icon"><GaugeIcon /></Empty.Media><Empty.Title role="heading" aria-level={2}
-            >{m.allowances_empty_title()}</Empty.Title
-          ><Empty.Description>{m.allowances_empty_description()}</Empty.Description></Empty.Header
-        ><Empty.Content
-          ><Button variant="outline" href="/providers">{m.allowances_manage_providers()}</Button></Empty.Content
-        ></Empty.Root>
+      <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
+        <Empty.Header>
+          <Empty.Media variant="icon"><GaugeIcon /></Empty.Media><Empty.Title role="heading" aria-level={2}>
+            {m.allowances_empty_title()}
+          </Empty.Title><Empty.Description>{m.allowances_empty_description()}</Empty.Description>
+        </Empty.Header><Empty.Content>
+          <Button variant="outline" href="/providers">{m.allowances_manage_providers()}</Button>
+        </Empty.Content>
+      </Empty.Root>
     </section>
   {:else}
     {#if readState.loadError}<RequestFailure
@@ -1111,7 +1191,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
             </InputGroup.Root>
             <Select.Root type="single" bind:value={catalogFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between">{catalogFilterLabel}</Select.Trigger>
+              <Select.Trigger class="allowances-select w-full justify-between" aria-label={catalogFilterLabel}>
+                {catalogFilterLabel}
+              </Select.Trigger>
               <Select.Content>
                 <Select.Group>
                   <Select.Item value="all">{m.allowances_filter_catalog_all()}</Select.Item>
@@ -1122,7 +1204,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               </Select.Content>
             </Select.Root>
             <Select.Root type="single" bind:value={conditionFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between">{conditionFilterLabel}</Select.Trigger>
+              <Select.Trigger class="allowances-select w-full justify-between" aria-label={conditionFilterLabel}>
+                {conditionFilterLabel}
+              </Select.Trigger>
               <Select.Content>
                 <Select.Group>
                   <Select.Item value="all">{m.allowances_filter_condition_all()}</Select.Item>
@@ -1133,7 +1217,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               </Select.Content>
             </Select.Root>
             <Select.Root type="single" bind:value={freshnessFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between">{freshnessFilterLabel}</Select.Trigger>
+              <Select.Trigger class="allowances-select w-full justify-between" aria-label={freshnessFilterLabel}>
+                {freshnessFilterLabel}
+              </Select.Trigger>
               <Select.Content>
                 <Select.Group>
                   <Select.Item value="all">{m.allowances_filter_freshness_all()}</Select.Item>
@@ -1216,9 +1302,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         <section class="allowance-matrix-section route-section min-w-0" aria-labelledby="allowance-matrix-title">
           <h2 id="allowance-matrix-title" class="sr-only">{m.allowances_matrix_title()}</h2>
           {#if visibleProviders.length === 0}
-            <Empty.Root class="p-8"
-              ><Empty.Header><Empty.Description>{m.allowances_filter_empty()}</Empty.Description></Empty.Header
-              ></Empty.Root>
+            <Empty.Root class="p-8">
+              <Empty.Header><Empty.Description>{m.allowances_filter_empty()}</Empty.Description></Empty.Header>
+            </Empty.Root>
           {:else}
             <ul class="border-t border-border/60" aria-label={m.allowances_matrix_title()}>
               {#each visibleProviders as provider (provider.target.provider_id)}

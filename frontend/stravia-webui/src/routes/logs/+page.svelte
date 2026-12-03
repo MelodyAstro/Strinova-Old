@@ -1,7 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { onMount, tick } from 'svelte'
-import { goto } from '$app/navigation'
+import { onMount, tick, untrack } from 'svelte'
+import { SvelteSet } from 'svelte/reactivity'
+import { afterNavigate, beforeNavigate, goto, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -26,8 +27,22 @@ import {
   isValidObservationRange,
   OBSERVATION_MIN_TOKEN_STOPS,
   OBSERVATION_PRESET_MINUTES,
+  OBSERVATION_TABS,
   ObservationWorkspace,
+  type ObservationTab,
+  type ObservationWorkspacePersistedState,
 } from '#lib/observation-workspace.svelte.js'
+import { syncQueryParams } from '#lib/url-query-nav.js'
+import { parseEnumParam } from '#lib/url-query-state.js'
+import {
+  isPlainObject,
+  parseBoolean,
+  parseEnum,
+  parseFiniteNumber,
+  parseString,
+  readViewState,
+  writeViewState,
+} from '#lib/view-state-storage.js'
 import type {
   ClientErrorSummary,
   ClientErrorType,
@@ -81,19 +96,108 @@ const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: ad
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
+const TAB_QUERY_DEFAULTS = { tab: 'interactions' } as const
+const LOGS_STORAGE_KEY = 'stravia:logs:workspace-v1'
+const OBSERVATION_STATUS_FILTERS = ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as const
+const CLIENT_ERROR_TYPE_FILTERS = ['all', 'failed', 'rejected'] as const
+const UPSTREAM_ERROR_OUTCOME_FILTERS = ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as const
+const OBSERVATION_PRESET_DURATIONS_MS = OBSERVATION_PRESET_MINUTES.map((minutes) => minutes * 60_000)
+
+type ObservationStatusFilter = (typeof OBSERVATION_STATUS_FILTERS)[number]
+
+interface LogsPageSnapshot {
+  workspace: ObservationWorkspacePersistedState
+  inspectorWidth: number
+}
+
+interface LogsPersistedViewState {
+  providerFilter?: string
+  modelFilter?: string
+  apiKeyFilter?: string
+  statusFilter?: ObservationStatusFilter
+  minTokenStop?: number
+  clientErrorTypeFilter?: ClientErrorType | 'all'
+  upstreamErrorOutcomeFilter?: UpstreamErrorOutcome | 'all'
+  durationMs?: number
+  customRange?: boolean
+  windowStart?: number
+  windowEnd?: number
+  inspectorWidth?: number
+}
+
+function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: LogsPersistedViewState = {}
+  const providerFilter = parseString(value.providerFilter)
+  if (providerFilter) parsed.providerFilter = providerFilter
+  const modelFilter = parseString(value.modelFilter)
+  if (modelFilter) parsed.modelFilter = modelFilter
+  const apiKeyFilter = parseString(value.apiKeyFilter)
+  if (apiKeyFilter) parsed.apiKeyFilter = apiKeyFilter
+  const statusFilter = parseEnum(value.statusFilter, OBSERVATION_STATUS_FILTERS)
+  if (statusFilter !== undefined) parsed.statusFilter = statusFilter
+  const minTokenStop = parseFiniteNumber(value.minTokenStop)
+  if (
+    minTokenStop !== undefined &&
+    Number.isInteger(minTokenStop) &&
+    minTokenStop >= 0 &&
+    minTokenStop < OBSERVATION_MIN_TOKEN_STOPS.length
+  ) {
+    parsed.minTokenStop = minTokenStop
+  }
+  const clientErrorTypeFilter = parseEnum(value.clientErrorTypeFilter, CLIENT_ERROR_TYPE_FILTERS)
+  if (clientErrorTypeFilter !== undefined) parsed.clientErrorTypeFilter = clientErrorTypeFilter
+  const upstreamErrorOutcomeFilter = parseEnum(value.upstreamErrorOutcomeFilter, UPSTREAM_ERROR_OUTCOME_FILTERS)
+  if (upstreamErrorOutcomeFilter !== undefined) parsed.upstreamErrorOutcomeFilter = upstreamErrorOutcomeFilter
+  const customRange = parseBoolean(value.customRange)
+  const durationMs = parseFiniteNumber(value.durationMs)
+  const windowStart = parseFiniteNumber(value.windowStart)
+  const windowEnd = parseFiniteNumber(value.windowEnd)
+  if (customRange === true) {
+    if (windowStart !== undefined && windowEnd !== undefined && isValidObservationRange(windowStart, windowEnd)) {
+      parsed.customRange = true
+      parsed.windowStart = windowStart
+      parsed.windowEnd = windowEnd
+      parsed.durationMs = windowEnd - windowStart
+    }
+  } else if (durationMs !== undefined && OBSERVATION_PRESET_DURATIONS_MS.includes(durationMs)) {
+    parsed.customRange = false
+    parsed.durationMs = durationMs
+  }
+  const width = parseFiniteNumber(value.inspectorWidth)
+  if (width !== undefined && width > 0) parsed.inspectorWidth = width
+  return parsed
+}
+
+function toObservationTab(value: string): ObservationTab {
+  return (OBSERVATION_TABS as readonly string[]).includes(value) ? (value as ObservationTab) : 'interactions'
+}
+
+function parseTabFromUrl(params: Pick<URLSearchParams, 'get'>): ObservationTab {
+  if (params.get('interaction')) return 'interactions'
+  return parseEnumParam(params, 'tab', OBSERVATION_TABS, 'interactions')
+}
+
+function syncTabQuery(tab: ObservationTab): Promise<void> {
+  return syncQueryParams({ tab }, { defaults: TAB_QUERY_DEFAULTS })
+}
+
 const ws = new ObservationWorkspace(
   admin.observations,
   subscribeToObservations,
   {
     focusLatest: async () => {
+      if (ws.activeTab !== 'interactions') return
       await tick()
       await canvas?.focusLatest()
     },
     focusNode: async (id) => {
+      if (ws.activeTab !== 'interactions') return
       await tick()
       await canvas?.focusNode(id)
     },
     fitAfterAllLoaded: async () => {
+      if (ws.activeTab !== 'interactions') return
       await tick()
       await canvas?.fitAfterAllLoaded()
     },
@@ -101,6 +205,123 @@ const ws = new ObservationWorkspace(
   },
   subscribeToInteractionLive,
 )
+
+const initialUrlTab = parseTabFromUrl(page.url.searchParams)
+if (initialUrlTab !== 'interactions') {
+  ws.restoreState({ activeTab: initialUrlTab })
+}
+
+const mountedTabs = new SvelteSet<ObservationTab>([toObservationTab(ws.activeTab)])
+$effect(() => {
+  const tab = toObservationTab(ws.activeTab)
+  untrack(() => {
+    if (!mountedTabs.has(tab)) mountedTabs.add(tab)
+  })
+})
+
+let snapshotRestored = false
+let lastRestoredSnapshotKey = ''
+let storageReady = $state(false)
+let workspaceStarted = false
+let disposed = false
+let afterNavReady = false
+let pendingTabSync: ObservationTab | null = null
+let userTabSyncTarget: ObservationTab | null = null
+let userTabSyncSeq = 0
+let uiActionSeq = 0
+let lastSamePathLinkSeq = 0
+let lastUserTabChangeSeq = 0
+
+function flushSyncTabQuery(tab: ObservationTab): void {
+  void Promise.resolve()
+    .then(() => Promise.resolve())
+    .then(() => {
+      if (!disposed) void syncTabQuery(tab)
+    })
+}
+
+async function syncUserTabQuery(tab: ObservationTab): Promise<void> {
+  const seq = ++userTabSyncSeq
+  userTabSyncTarget = tab
+  try {
+    await syncTabQuery(tab)
+  } finally {
+    if (seq === userTabSyncSeq && parseTabFromUrl((page.shallow?.url ?? page.url).searchParams) === tab) {
+      userTabSyncTarget = null
+    }
+  }
+}
+
+beforeNavigate(({ type, to, cancel }) => {
+  // SvelteKit 对 <a> 点击会延迟一帧（rAF + setTimeout）再启动 link 导航；
+  // 若用户已在其后切换页签，取消该过期的同路由 link 导航，避免把 activeTab 拉回默认页签。
+  if (type === 'link' && to?.url.pathname === page.url.pathname && lastUserTabChangeSeq > lastSamePathLinkSeq) {
+    cancel()
+  }
+})
+
+function scheduleSyncTabQuery(tab: ObservationTab): void {
+  if (!afterNavReady) {
+    pendingTabSync = tab
+    return
+  }
+  flushSyncTabQuery(tab)
+}
+
+snapshot<LogsPageSnapshot>({
+  id: 'logs-page',
+  capture: () => ({ workspace: ws.captureState(), inspectorWidth }),
+  restore: (value) => {
+    if (!value || typeof value !== 'object') return
+    const key = JSON.stringify(value)
+    if (snapshotRestored && key === lastRestoredSnapshotKey) return
+    snapshotRestored = true
+    lastRestoredSnapshotKey = key
+    if (typeof value.inspectorWidth === 'number' && Number.isFinite(value.inspectorWidth)) {
+      inspectorWidth = value.inspectorWidth
+    }
+    if (value.workspace && typeof value.workspace === 'object') {
+      const currentDeepLink = page.url.searchParams.get('interaction')
+      const restoredTab = currentDeepLink ? 'interactions' : toObservationTab(value.workspace.activeTab)
+      ws.restoreState({ ...value.workspace, activeTab: restoredTab })
+      if (workspaceStarted) {
+        void ws.applyFilters()
+        if (currentDeepLink) void ws.deepLinkInteraction(currentDeepLink)
+      }
+      if (!currentDeepLink) {
+        scheduleSyncTabQuery(restoredTab)
+      }
+    }
+  },
+})
+
+afterNavigate(({ shallow, type }) => {
+  afterNavReady = true
+  if (pendingTabSync !== null) {
+    const target = pendingTabSync
+    pendingTabSync = null
+    flushSyncTabQuery(target)
+    return
+  }
+  if (!shallow && type !== 'enter') {
+    const urlTab = parseTabFromUrl(page.url.searchParams)
+    if (userTabSyncTarget !== null) {
+      if (urlTab === userTabSyncTarget) {
+        userTabSyncTarget = null
+      } else {
+        // 在途链接导航（如侧栏重复点击 /logs）晚于用户切页签提交时，保留用户选择的页签并重新同步 URL。
+        const target = userTabSyncTarget
+        void Promise.resolve().then(() => {
+          if (!disposed && userTabSyncTarget === target) void syncUserTabQuery(target)
+        })
+      }
+      return
+    }
+    if (urlTab !== ws.activeTab) {
+      void ws.tabChanged(urlTab)
+    }
+  }
+})
 
 const selectedOutputPreview = $derived(
   ws.interactionDetail ? observationOutputPreview(ws.interactionDetail, ws.selectedLiveBlocks) : undefined,
@@ -112,15 +333,79 @@ const draftEndMs = $derived(new Date(draftEnd).getTime())
 const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndMs))
 
 onMount(() => {
+  if (!snapshotRestored) {
+    const urlTab = parseTabFromUrl(page.url.searchParams)
+    const stored = readViewState(LOGS_STORAGE_KEY, parseLogsViewState)
+    if (stored) {
+      if (stored.inspectorWidth !== undefined) {
+        inspectorWidth = stored.inspectorWidth
+      }
+      ws.restoreState({
+        activeTab: urlTab,
+        providerFilter: stored.providerFilter,
+        modelFilter: stored.modelFilter,
+        apiKeyFilter: stored.apiKeyFilter,
+        statusFilter: stored.statusFilter,
+        minTokenStop: stored.minTokenStop,
+        clientErrorTypeFilter: stored.clientErrorTypeFilter,
+        upstreamErrorOutcomeFilter: stored.upstreamErrorOutcomeFilter,
+        durationMs: stored.durationMs,
+        customRange: stored.customRange,
+        windowIndex: 0,
+        windowStart: stored.windowStart,
+        windowEnd: stored.windowEnd,
+      })
+    } else if (urlTab !== ws.activeTab) {
+      ws.restoreState({ activeTab: urlTab })
+    }
+  }
+  storageReady = true
+  workspaceStarted = true
   void ws.start()
+  const onDocumentClick = (event: MouseEvent): void => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const target = event.target instanceof Element ? event.target : null
+    const anchor = target?.closest('a[href]')
+    if (!(anchor instanceof HTMLAnchorElement)) return
+    if (anchor.target && anchor.target !== '_self') return
+    try {
+      const targetUrl = new URL(anchor.href, window.location.href)
+      if (targetUrl.origin === window.location.origin && targetUrl.pathname === page.url.pathname) {
+        lastSamePathLinkSeq = ++uiActionSeq
+      }
+    } catch {
+      // 无效 href 不会触发 SvelteKit 导航，直接忽略。
+    }
+  }
+  document.addEventListener('click', onDocumentClick, true)
   const clock = setInterval(() => ws.advanceClock(), 1000)
   return () => {
+    disposed = true
+    document.removeEventListener('click', onDocumentClick, true)
     clearInterval(clock)
     ws.dispose()
     if (fullscreen && document.fullscreenElement === workspaceEl) {
       void document.exitFullscreen().catch((error: unknown) => toast.error(localizeBackendErrorMessage(error)))
     }
   }
+})
+
+$effect(() => {
+  if (!storageReady || ws.durationMs <= 0) return
+  const customRange = ws.customRange
+  writeViewState<LogsPersistedViewState>(LOGS_STORAGE_KEY, {
+    providerFilter: ws.providerFilter,
+    modelFilter: ws.modelFilter,
+    apiKeyFilter: ws.apiKeyFilter,
+    statusFilter: parseEnum(ws.statusFilter, OBSERVATION_STATUS_FILTERS) ?? 'all',
+    minTokenStop: ws.minTokenStop,
+    clientErrorTypeFilter: ws.clientErrorTypeFilter,
+    upstreamErrorOutcomeFilter: ws.upstreamErrorOutcomeFilter,
+    durationMs: ws.durationMs,
+    customRange,
+    ...(customRange ? { windowStart: ws.windowStart, windowEnd: ws.windowEnd } : {}),
+    inspectorWidth,
+  })
 })
 
 $effect(() => {
@@ -135,8 +420,32 @@ $effect(() => {
 // 派生值按值去重：只改 highlight 参数的导航不会重新打开 Interaction。
 const deepLinkId = $derived(page.url.searchParams.get('interaction'))
 $effect(() => {
-  if (deepLinkId) void ws.deepLinkInteraction(deepLinkId)
+  if (!deepLinkId) return
+  if (untrack(() => ws.activeTab) !== 'interactions') {
+    void ws.tabChanged('interactions')
+  }
+  void ws.deepLinkInteraction(deepLinkId)
+  if (untrack(() => page.url.searchParams.has('tab'))) {
+    scheduleSyncTabQuery('interactions')
+  }
 })
+
+function handleTabChange(value: string): void {
+  const tab = toObservationTab(value)
+  lastUserTabChangeSeq = ++uiActionSeq
+  mountedTabs.add(tab)
+  void ws.tabChanged(tab)
+  void syncUserTabQuery(tab)
+}
+
+async function openErrorInteraction(kind: 'client' | 'upstream'): Promise<void> {
+  if (kind === 'client') await ws.openClientErrorInteraction()
+  else await ws.openUpstreamErrorInteraction()
+  if (ws.activeTab === 'interactions') {
+    lastUserTabChangeSeq = ++uiActionSeq
+    await syncUserTabQuery('interactions')
+  }
+}
 
 // 仅从命中记录进入（highlight 参数）时高亮；离开该 Interaction 或点「清除高亮」即清除参数。
 const highlightId = $derived(page.url.searchParams.get(HIT_HIGHLIGHT_QUERY) === HIT_HIGHLIGHT_VALUE ? deepLinkId : null)
@@ -262,7 +571,9 @@ async function downloadBundle(): Promise<void> {
     variant="ghost"
     size="icon-sm"
     aria-label={m.observation_refresh_anchor()}
-    onclick={() => void ws.refreshAnchor()}><RefreshCwIcon /></Button>
+    onclick={() => void ws.refreshAnchor()}>
+    <RefreshCwIcon />
+  </Button>
   <Button
     bind:ref={fullscreenButton}
     variant="ghost"
@@ -276,20 +587,23 @@ async function downloadBundle(): Promise<void> {
 
 {#snippet headerActions()}
   <div class="flex flex-wrap items-center gap-2">
-    <Button variant="outline" onclick={() => (filterOpen = true)}
-      ><SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if ws.activeFilterCount}<span
-          >· {ws.activeFilterCount}</span
-        >{/if}</Button>
+    <Button variant="outline" onclick={() => (filterOpen = true)}>
+      <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if ws.activeFilterCount}<span>
+          · {ws.activeFilterCount}
+        </span>{/if}
+    </Button>
     <DropdownMenu.Root>
       <DropdownMenu.Trigger>
         {#snippet child({ props })}
-          <Button {...props} variant="outline" size="icon" aria-label={m.common_more_actions()}
-            ><MoreHorizontalIcon /></Button>
+          <Button {...props} variant="outline" size="icon" aria-label={m.common_more_actions()}>
+            <MoreHorizontalIcon />
+          </Button>
         {/snippet}
       </DropdownMenu.Trigger>
       <DropdownMenu.Content class="w-48" align="end">
-        <DropdownMenu.Item variant="destructive" onSelect={() => (clearOpen = true)}
-          >{m.observation_clear_history()}</DropdownMenu.Item>
+        <DropdownMenu.Item variant="destructive" onSelect={() => (clearOpen = true)}>
+          {m.observation_clear_history()}
+        </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Root>
   </div>
@@ -312,18 +626,22 @@ async function downloadBundle(): Promise<void> {
     <h2 id="observation-workspace-title" class="sr-only">{m.observation_interaction_chains()}</h2>
     <div class="workspace-toolbar">
       <div class="toolbar-tabs">
-        <Tabs.Root value={ws.activeTab} onValueChange={(value: string) => void ws.tabChanged(value)}>
-          <Tabs.List
-            ><Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
-              value="client-errors">{m.observation_client_errors()}</Tabs.Trigger
-            ><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger></Tabs.List>
+        <Tabs.Root value={ws.activeTab} onValueChange={handleTabChange}>
+          <Tabs.List>
+            <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
+              value="client-errors">
+              {m.observation_client_errors()}
+            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger>
+          </Tabs.List>
         </Tabs.Root>
         {#if ws.activeTab === 'client-errors'}
-          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status"
-            >{ws.clientErrors.length} / {ws.clientErrorTotal}</span>
+          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status">
+            {ws.clientErrors.length} / {ws.clientErrorTotal}
+          </span>
         {:else if ws.activeTab === 'upstream-errors'}
-          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status"
-            >{ws.upstreamErrors.length} / {ws.upstreamErrorTotal}</span>
+          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status">
+            {ws.upstreamErrors.length} / {ws.upstreamErrorTotal}
+          </span>
         {/if}
       </div>
       <TimeWindowControls
@@ -347,8 +665,9 @@ async function downloadBundle(): Promise<void> {
         trailing={windowTrailing} />
     </div>
 
-    {#if ws.activeTab === 'interactions'}
-      <div class="canvas-stage">
+    {#if mountedTabs.has('interactions') || ws.activeTab === 'interactions'}
+      {@const hidden = ws.activeTab !== 'interactions'}
+      <div class="canvas-stage" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
         {#if ws.loadError && !canvasEmpty}
           <div class="canvas-refresh-error">
             <RequestFailure message={localizeBackendErrorMessage(ws.loadError)} retry={() => ws.reloadForest()} />
@@ -387,26 +706,24 @@ async function downloadBundle(): Promise<void> {
             {:else if ws.loadError}
               <RequestFailure message={localizeBackendErrorMessage(ws.loadError)} retry={() => ws.reloadForest()} />
             {:else}
-              <Empty.Root
-                ><Empty.Header
-                  ><Empty.Title
-                    >{ws.activeFilterCount
-                      ? m.observation_no_matching_chains()
-                      : m.observation_no_chains()}</Empty.Title
-                  ><Empty.Description
-                    >{ws.activeFilterCount
-                      ? m.observation_clear_filters_help()
-                      : m.observation_new_requests_appear()}</Empty.Description
-                  ></Empty.Header
-                >{#if ws.activeFilterCount}<Empty.Content
-                    ><Button
+              <Empty.Root>
+                <Empty.Header>
+                  <Empty.Title>
+                    {ws.activeFilterCount ? m.observation_no_matching_chains() : m.observation_no_chains()}
+                  </Empty.Title><Empty.Description>
+                    {ws.activeFilterCount ? m.observation_clear_filters_help() : m.observation_new_requests_appear()}
+                  </Empty.Description>
+                </Empty.Header>{#if ws.activeFilterCount}<Empty.Content>
+                    <Button
                       variant="outline"
                       onclick={() => {
                         ws.clearFilters()
                         void ws.applyFilters()
-                      }}>{m.observation_clear_filters()}</Button
-                    ></Empty.Content
-                  >{/if}</Empty.Root>
+                      }}>
+                      {m.observation_clear_filters()}
+                    </Button>
+                  </Empty.Content>{/if}
+              </Empty.Root>
             {/if}
           </div>
         {/if}
@@ -438,8 +755,10 @@ async function downloadBundle(): Promise<void> {
               : undefined} />
         {/if}
       </div>
-    {:else if ws.activeTab === 'client-errors'}
-      <div class="error-list-view">
+    {/if}
+    {#if mountedTabs.has('client-errors') || ws.activeTab === 'client-errors'}
+      {@const hidden = ws.activeTab !== 'client-errors'}
+      <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
         <h2 class="sr-only">{m.observation_client_errors()}</h2>
         {#if ws.clientErrorError}
           <RequestFailure
@@ -449,12 +768,13 @@ async function downloadBundle(): Promise<void> {
         {/if}
         {#if ws.clientErrorLoading && ws.clientErrors.length === 0}
           <div class="stage-state" role="status">{m.observation_loading_client_errors()}</div>
-        {:else if ws.clientErrors.length === 0 && !ws.clientErrorError}<Empty.Root class="flex-1"
-            ><Empty.Header
-              ><Empty.Title>{m.observation_no_client_errors()}</Empty.Title><Empty.Description
-                >{m.observation_no_client_errors_description()}</Empty.Description
-              ></Empty.Header
-            ></Empty.Root>
+        {:else if ws.clientErrors.length === 0 && !ws.clientErrorError}<Empty.Root class="flex-1">
+            <Empty.Header>
+              <Empty.Title>{m.observation_no_client_errors()}</Empty.Title><Empty.Description>
+                {m.observation_no_client_errors_description()}
+              </Empty.Description>
+            </Empty.Header>
+          </Empty.Root>
         {:else if ws.clientErrors.length > 0}
           <ClientErrorTable
             items={ws.clientErrors}
@@ -462,8 +782,9 @@ async function downloadBundle(): Promise<void> {
             onselect={(clientError: ClientErrorSummary) => void ws.selectClientError(clientError)} />
         {/if}
         {#if ws.clientErrorCursor}<div class="border-t p-3 text-center">
-            <Button variant="outline" disabled={ws.clientErrorLoading} onclick={() => void ws.loadClientErrors(false)}
-              >{ws.clientErrorLoading ? m.observation_loading_more() : m.observation_load_more()}</Button>
+            <Button variant="outline" disabled={ws.clientErrorLoading} onclick={() => void ws.loadClientErrors(false)}>
+              {ws.clientErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
+            </Button>
           </div>{/if}
         {#if ws.selectedClientError}<ObservationInspector
             portalTarget={fullscreen ? workspaceEl : undefined}
@@ -471,7 +792,7 @@ async function downloadBundle(): Promise<void> {
             error={ws.clientErrorDetailError ? localizeBackendErrorMessage(ws.clientErrorDetailError) : undefined}
             onretry={() => void ws.refreshSelectedDetail()}
             oninteraction={ws.clientErrorDetail?.request.interaction_id
-              ? () => void ws.openClientErrorInteraction()
+              ? () => void openErrorInteraction('client')
               : undefined}
             loading={ws.clientErrorDetailLoading}
             width={inspectorWidth}
@@ -480,8 +801,10 @@ async function downloadBundle(): Promise<void> {
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()} />{/if}
       </div>
-    {:else if ws.activeTab === 'upstream-errors'}
-      <div class="error-list-view">
+    {/if}
+    {#if mountedTabs.has('upstream-errors') || ws.activeTab === 'upstream-errors'}
+      {@const hidden = ws.activeTab !== 'upstream-errors'}
+      <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
         <h2 class="sr-only">{m.observation_upstream_errors()}</h2>
         {#if ws.upstreamErrorError}
           <RequestFailure
@@ -491,12 +814,13 @@ async function downloadBundle(): Promise<void> {
         {/if}
         {#if ws.upstreamErrorLoading && ws.upstreamErrors.length === 0}
           <div class="stage-state" role="status">{m.observation_loading_upstream_errors()}</div>
-        {:else if ws.upstreamErrors.length === 0 && !ws.upstreamErrorError}<Empty.Root class="flex-1"
-            ><Empty.Header
-              ><Empty.Title>{m.observation_no_upstream_errors()}</Empty.Title><Empty.Description
-                >{m.observation_no_upstream_errors_description()}</Empty.Description
-              ></Empty.Header
-            ></Empty.Root>
+        {:else if ws.upstreamErrors.length === 0 && !ws.upstreamErrorError}<Empty.Root class="flex-1">
+            <Empty.Header>
+              <Empty.Title>{m.observation_no_upstream_errors()}</Empty.Title><Empty.Description>
+                {m.observation_no_upstream_errors_description()}
+              </Empty.Description>
+            </Empty.Header>
+          </Empty.Root>
         {:else if ws.upstreamErrors.length > 0}
           <UpstreamErrorTable
             items={ws.upstreamErrors}
@@ -507,8 +831,9 @@ async function downloadBundle(): Promise<void> {
             <Button
               variant="outline"
               disabled={ws.upstreamErrorLoading}
-              onclick={() => void ws.loadUpstreamErrors(false)}
-              >{ws.upstreamErrorLoading ? m.observation_loading_more() : m.observation_load_more()}</Button>
+              onclick={() => void ws.loadUpstreamErrors(false)}>
+              {ws.upstreamErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
+            </Button>
           </div>{/if}
         {#if ws.selectedUpstreamError}<ObservationInspector
             portalTarget={fullscreen ? workspaceEl : undefined}
@@ -516,7 +841,7 @@ async function downloadBundle(): Promise<void> {
             error={ws.upstreamErrorDetailError ? localizeBackendErrorMessage(ws.upstreamErrorDetailError) : undefined}
             onretry={() => void ws.refreshSelectedDetail()}
             oninteraction={ws.upstreamErrorDetail?.error.interaction_id
-              ? () => void ws.openUpstreamErrorInteraction()
+              ? () => void openErrorInteraction('upstream')
               : undefined}
             loading={ws.upstreamErrorDetailLoading}
             width={inspectorWidth}
@@ -581,115 +906,123 @@ async function downloadBundle(): Promise<void> {
   </Dialog.Content>
 </Dialog.Root>
 
-<Sheet.Root bind:open={filterOpen}
-  ><Sheet.Content
+<Sheet.Root bind:open={filterOpen}>
+  <Sheet.Content
     side="right"
     class="w-full! max-w-none! sm:max-w-sm!"
     closeLabel={m.observation_close_filters()}
-    aria-describedby={undefined}
-    ><Sheet.Header
-      ><div class="flex items-center gap-1.5">
+    aria-describedby={undefined}>
+    <Sheet.Header>
+      <div class="flex items-center gap-1.5">
         <Sheet.Title>{m.observation_filters()}</Sheet.Title>
         <Field.Help hint={m.observation_filters_description()} />
-      </div></Sheet.Header>
+      </div>
+    </Sheet.Header>
     <div class="route-overlay-body">
       <Field.FieldGroup>
-        <Field.Field
-          ><Field.FieldLabel for="observation-provider">{m.common_model_service()}</Field.FieldLabel><SearchCombobox
+        <Field.Field>
+          <Field.FieldLabel for="observation-provider">{m.common_model_service()}</Field.FieldLabel><SearchCombobox
             id="observation-provider"
             value={ws.providerFilter === 'all' ? '' : ws.providerFilter}
             options={(providersQuery.data ?? []).map((provider) => ({ value: provider.id, label: provider.name }))}
             placeholder={m.logs_all_model_services()}
             emptyText={m.common_no_matching_providers()}
             clearLabel={m.common_table_clear_filter()}
-            onValueChange={(value: string) => ws.setProviderFilter(value || 'all')} /></Field.Field>
-        <Field.Field
-          ><Field.FieldLabel for="observation-model">{m.common_model()}</Field.FieldLabel><SearchCombobox
+            onValueChange={(value: string) => ws.setProviderFilter(value || 'all')} />
+        </Field.Field>
+        <Field.Field>
+          <Field.FieldLabel for="observation-model">{m.common_model()}</Field.FieldLabel><SearchCombobox
             id="observation-model"
             value={ws.modelFilter === 'all' ? '' : ws.modelFilter}
             options={(modelsQuery.data ?? []).map(logicalModelOption)}
             placeholder={m.common_all_models()}
             emptyText={m.common_no_matching_models()}
             clearLabel={m.common_table_clear_filter()}
-            onValueChange={(value: string) => ws.setModelFilter(value || 'all')} /></Field.Field>
-        <Field.Field
-          ><Field.FieldLabel for="observation-key">{m.common_api_key()}</Field.FieldLabel><Select.Root
+            onValueChange={(value: string) => ws.setModelFilter(value || 'all')} />
+        </Field.Field>
+        <Field.Field>
+          <Field.FieldLabel for="observation-key">{m.common_api_key()}</Field.FieldLabel><Select.Root
             type="single"
-            bind:value={() => ws.apiKeyFilter, (value: string) => ws.setApiKeyFilter(value)}
-            ><Select.Trigger id="observation-key" class="w-full"
-              >{keysQuery.data?.find((item) => item.id === ws.apiKeyFilter)?.name ??
-                m.observation_all()}</Select.Trigger
-            ><Select.Content
-              ><Select.Group
-                ><Select.Item value="all">{m.observation_all()}</Select.Item
-                >{#each keysQuery.data ?? [] as key (key.id)}<Select.Item value={key.id} label={key.name}
-                    >{key.name}</Select.Item
-                  >{/each}</Select.Group
-              ></Select.Content
-            ></Select.Root
-          ></Field.Field>
-        {#if ws.activeTab === 'client-errors'}<Field.Field
-            ><Field.FieldLabel for="observation-client-error-type">{m.observation_client_error_type()}</Field.FieldLabel
-            ><Select.Root
+            bind:value={() => ws.apiKeyFilter, (value: string) => ws.setApiKeyFilter(value)}>
+            <Select.Trigger id="observation-key" class="w-full">
+              {keysQuery.data?.find((item) => item.id === ws.apiKeyFilter)?.name ?? m.observation_all()}
+            </Select.Trigger><Select.Content>
+              <Select.Group>
+                <Select.Item value="all">
+                  {m.observation_all()}
+                </Select.Item>{#each keysQuery.data ?? [] as key (key.id)}<Select.Item value={key.id} label={key.name}>
+                    {key.name}
+                  </Select.Item>{/each}
+              </Select.Group>
+            </Select.Content>
+          </Select.Root>
+        </Field.Field>
+        {#if ws.activeTab === 'client-errors'}<Field.Field>
+            <Field.FieldLabel for="observation-client-error-type">
+              {m.observation_client_error_type()}
+            </Field.FieldLabel><Select.Root
               type="single"
               bind:value={
                 () => ws.clientErrorTypeFilter,
                 (value: string) => ws.setClientErrorTypeFilter(value as ClientErrorType | 'all')
-              }
-              ><Select.Trigger id="observation-client-error-type" class="w-full"
-                >{ws.clientErrorTypeFilter === 'all'
+              }>
+              <Select.Trigger id="observation-client-error-type" class="w-full">
+                {ws.clientErrorTypeFilter === 'all'
                   ? m.observation_all()
-                  : clientErrorTypeLabel(ws.clientErrorTypeFilter)}</Select.Trigger
-              ><Select.Content
-                ><Select.Group
-                  >{#each ['all', 'failed', 'rejected'] as type (type)}<Select.Item value={type}
-                      >{type === 'all' ? m.observation_all() : clientErrorTypeLabel(type)}</Select.Item
-                    >{/each}</Select.Group
-                ></Select.Content
-              ></Select.Root
-            ></Field.Field>
-        {:else if ws.activeTab === 'upstream-errors'}<Field.Field
-            ><Field.FieldLabel for="observation-upstream-outcome">{m.observation_upstream_result()}</Field.FieldLabel
-            ><Select.Root
+                  : clientErrorTypeLabel(ws.clientErrorTypeFilter)}
+              </Select.Trigger><Select.Content>
+                <Select.Group>
+                  {#each ['all', 'failed', 'rejected'] as type (type)}<Select.Item value={type}>
+                      {type === 'all' ? m.observation_all() : clientErrorTypeLabel(type)}
+                    </Select.Item>{/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+        {:else if ws.activeTab === 'upstream-errors'}<Field.Field>
+            <Field.FieldLabel for="observation-upstream-outcome">
+              {m.observation_upstream_result()}
+            </Field.FieldLabel><Select.Root
               type="single"
               bind:value={
                 () => ws.upstreamErrorOutcomeFilter,
                 (value: string) => ws.setUpstreamErrorOutcomeFilter(value as UpstreamErrorOutcome | 'all')
-              }
-              ><Select.Trigger id="observation-upstream-outcome" class="w-full"
-                >{ws.upstreamErrorOutcomeFilter === 'all'
+              }>
+              <Select.Trigger id="observation-upstream-outcome" class="w-full">
+                {ws.upstreamErrorOutcomeFilter === 'all'
                   ? m.observation_all()
-                  : upstreamErrorOutcomeLabel(ws.upstreamErrorOutcomeFilter)}</Select.Trigger
-              ><Select.Content
-                ><Select.Group
-                  >{#each ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as outcome (outcome)}<Select.Item
-                      value={outcome}
-                      >{outcome === 'all' ? m.observation_all() : upstreamErrorOutcomeLabel(outcome)}</Select.Item
-                    >{/each}</Select.Group
-                ></Select.Content
-              ></Select.Root
-            ></Field.Field>
+                  : upstreamErrorOutcomeLabel(ws.upstreamErrorOutcomeFilter)}
+              </Select.Trigger><Select.Content>
+                <Select.Group>
+                  {#each ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as outcome (outcome)}<Select.Item
+                      value={outcome}>
+                      {outcome === 'all' ? m.observation_all() : upstreamErrorOutcomeLabel(outcome)}
+                    </Select.Item>{/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
         {/if}
-        {#if ws.activeTab === 'interactions'}<Field.Field
-            ><Field.FieldLabel for="observation-status">{m.common_status()}</Field.FieldLabel><Select.Root
+        {#if ws.activeTab === 'interactions'}<Field.Field>
+            <Field.FieldLabel for="observation-status">{m.common_status()}</Field.FieldLabel><Select.Root
               type="single"
-              bind:value={() => ws.statusFilter, (value: string) => ws.setStatusFilter(value)}
-              ><Select.Trigger id="observation-status" class="w-full"
-                >{ws.statusFilter === 'all'
-                  ? m.observation_all()
-                  : observationStatusLabel(ws.statusFilter)}</Select.Trigger
-              ><Select.Content
-                ><Select.Group
-                  >{#each ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as status (status)}<Select.Item
-                      value={status}
-                      >{status === 'all' ? m.observation_all() : observationStatusLabel(status)}</Select.Item
-                    >{/each}</Select.Group
-                ></Select.Content
-              ></Select.Root
-            ></Field.Field>
+              bind:value={() => ws.statusFilter, (value: string) => ws.setStatusFilter(value)}>
+              <Select.Trigger id="observation-status" class="w-full">
+                {ws.statusFilter === 'all' ? m.observation_all() : observationStatusLabel(ws.statusFilter)}
+              </Select.Trigger><Select.Content>
+                <Select.Group>
+                  {#each ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as status (status)}<Select.Item
+                      value={status}>
+                      {status === 'all' ? m.observation_all() : observationStatusLabel(status)}
+                    </Select.Item>{/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
           <Field.Field>
-            <Field.FieldLabel for="observation-min-tokens" hint={m.observation_min_tokens_hint()}
-              >{m.observation_min_tokens()}</Field.FieldLabel>
+            <Field.FieldLabel for="observation-min-tokens" hint={m.observation_min_tokens_hint()}>
+              {m.observation_min_tokens()}
+            </Field.FieldLabel>
             <div class="flex items-center gap-3">
               <Slider
                 id="observation-min-tokens"
@@ -699,22 +1032,25 @@ async function downloadBundle(): Promise<void> {
                 step={1}
                 class="flex-1"
                 aria-label={m.observation_min_tokens()} />
-              <span class="font-technical w-14 shrink-0 text-right text-sm tabular-nums" aria-live="polite"
-                >{ws.minTokensFilter > 0 ? formatCompactCount(ws.minTokensFilter) : m.observation_all()}</span>
+              <span class="font-technical w-14 shrink-0 text-right text-sm tabular-nums" aria-live="polite">
+                {ws.minTokensFilter > 0 ? formatCompactCount(ws.minTokensFilter) : m.observation_all()}
+              </span>
             </div>
           </Field.Field>
         {/if}
       </Field.FieldGroup>
     </div>
-    <Sheet.Footer
-      ><Button variant="ghost" onclick={() => ws.clearFilters()}>{m.observation_clear_filters()}</Button><Button
+    <Sheet.Footer>
+      <Button variant="ghost" onclick={() => ws.clearFilters()}>{m.observation_clear_filters()}</Button><Button
         onclick={() => {
           filterOpen = false
           void ws.applyFilters()
-        }}>{m.observation_apply_filters()}</Button
-      ></Sheet.Footer
-    ></Sheet.Content
-  ></Sheet.Root>
+        }}>
+        {m.observation_apply_filters()}
+      </Button>
+    </Sheet.Footer>
+  </Sheet.Content>
+</Sheet.Root>
 
 <AlertDialog.Root bind:open={clearOpen}>
   <AlertDialog.Content>
@@ -724,8 +1060,9 @@ async function downloadBundle(): Promise<void> {
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" disabled={clearing} onclick={() => void clearHistory()}
-        >{clearing ? m.observation_clearing() : m.observation_clear_history()}</AlertDialog.Action>
+      <AlertDialog.Action variant="destructive" disabled={clearing} onclick={() => void clearHistory()}>
+        {clearing ? m.observation_clearing() : m.observation_clear_history()}
+      </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
@@ -820,6 +1157,10 @@ async function downloadBundle(): Promise<void> {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+}
+.canvas-stage[hidden],
+.error-list-view[hidden] {
+  display: none;
 }
 .error-list-view > .border-t {
   flex-shrink: 0;

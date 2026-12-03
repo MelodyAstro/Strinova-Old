@@ -3,7 +3,7 @@ name = "stravia-vendor-command-code"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file = "../../../LICENSE-PLUGINS"
 description = "Self-contained Wasm guest for the Command Code provider"
 publish = false
 
@@ -16,8 +16,7 @@ workspace = true
 [dependencies]
 stravia-vendor-sdk = { workspace = true }
 stravia-vendor-common = { workspace = true }
-stravia-protocol-codec = { workspace = true }
-stravia-runtime-contract = { workspace = true }
+stravia-protocol-contract = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
@@ -30,3 +29,7 @@ uuid = { workspace = true }
 [build-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+stravia-protocol-codec = { workspace = true }
+stravia-runtime-contract = { workspace = true }

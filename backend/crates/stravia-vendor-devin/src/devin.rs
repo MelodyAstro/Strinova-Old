@@ -14,9 +14,8 @@ use crate::codec::devin_connect::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiStreamDelta};
-use stravia_vendor_common::common;
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, AiStreamDelta};
+use stravia_vendor_common::{ResponseAccumulator, common};
 use stravia_vendor_sdk::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
     CANONICAL_FORMAT_VERSION, Capability, ChannelDescriptor, DataCompatibility, DiscoverResponse,
@@ -28,25 +27,6 @@ use stravia_vendor_sdk::{
 const DEFAULT_BASE_URL: &str = "https://server.codeium.com";
 const CATALOG_PATH: &str = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs";
 const MAX_UNARY_BODY: usize = 16 * 1024 * 1024;
-const STATIC_MODELS: &[&str] = &[
-    "swe-1-6-slow",
-    "swe-1-7",
-    "swe-1-7-lightning",
-    "swe-2-medium",
-    "swe-2-high",
-    "swe-2-max",
-    "claude-sonnet-5-medium",
-    "claude-opus-5-medium",
-    "claude-5-fable-medium",
-    "gpt-5-4-medium",
-    "gpt-5-5-medium",
-    "gpt-5-6-luna-medium",
-    "gemini-3-5-flash-medium",
-    "gemini-3-1-pro-low",
-    "glm-5-2",
-    "kimi-k2-7",
-    "deepseek-v4",
-];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PrivateState {
@@ -217,7 +197,7 @@ pub(crate) fn execute(
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let token = session_token(&provider)?;
     let platform = client_platform(&provider)?;
@@ -244,18 +224,20 @@ fn infer(
         .filter(|selector| !selector.is_empty())
     {
         request.model = selector.to_string();
-        if let Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) =
+        if let Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) =
             &request.reasoning.target_control
         {
             request.model = selector::selector_with_level(&request.model, value);
         }
-    } else if let Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+    } else if let Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort {
         value,
     }) = &request.reasoning.target_control
     {
         request.model = selector::selector_with_level(&request.model, value);
     }
-    stravia_protocol_codec::codec::tool_correlation::normalize_request_tool_results(&mut request);
+    stravia_vendor_common::ensure_native_platform();
+    stravia_vendor_sdk::codec::normalize_request_tool_results(&mut request)
+        .map_err(|err| err.into_request_plugin_error())?;
     request.stream.enabled = true;
 
     let affinity = provider
@@ -309,7 +291,7 @@ fn infer(
             format!("Devin request is not representable: {err}"),
         )
     })?;
-    let body = wrap_request(&proto).map_err(|err| {
+    let framed = wrap_request(&proto).map_err(|err| {
         error(
             ErrorKind::Trapped,
             format!("frame Devin Connect request: {err}"),
@@ -320,8 +302,8 @@ fn infer(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
             url: endpoint(&provider, GET_CHAT_MESSAGE_PATH),
-            headers: crate::inference_fields(connect_headers(token, true)),
-            body,
+            headers: crate::inference_fields(connect_headers(token, true, framed.compressed)),
+            body: framed.body,
         },
         &crate::inference_options(),
     )?;
@@ -349,9 +331,11 @@ fn decode_inference(
     response: stravia_vendor_sdk::HttpResponse,
     protected_reasoning_untrusted: bool,
 ) -> Result<OperationOutput, PluginError> {
+    stravia_vendor_common::ensure_native_platform();
     let mut parser = crate::codec::devin_connect::DevinConnectStreamParser::new()
         .with_protected_reasoning_untrusted(protected_reasoning_untrusted);
-    let mut accumulator = StreamResponseAccumulator::default();
+    let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
+        .map_err(|err| err.into_response_plugin_error())?;
     let mut produced_output = false;
     while let Some(chunk) = response.read_body()? {
         let deltas = parser.parse_chunk(&chunk).map_err(|err| {
@@ -381,14 +365,16 @@ fn decode_inference(
         &mut produced_output,
         parser.protected_reasoning_rejected(),
     )?;
-    let complete = accumulator.into_ai_response();
+    let complete = accumulator
+        .finish()
+        .map_err(|err| err.into_response_plugin_error())?;
     host.emit_completed(&complete)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
 }
 
 fn emit_deltas(
     host: &GuestHost,
-    accumulator: &mut StreamResponseAccumulator,
+    accumulator: &mut ResponseAccumulator,
     deltas: &[AiStreamDelta],
     produced_output: &mut bool,
     protected_reasoning_rejected: bool,
@@ -398,9 +384,18 @@ fn emit_deltas(
     if let Some(error) =
         uncommitted_stream_error(deltas, *produced_output, protected_reasoning_rejected)
     {
-        for delta in deltas.iter().filter(|delta| !is_terminal(delta)) {
+        let non_terminal: Vec<AiStreamDelta> = deltas
+            .iter()
+            .filter(|delta| !is_terminal(delta))
+            .cloned()
+            .collect();
+        for delta in &non_terminal {
             host.emit_delta(delta)?;
-            accumulator.apply(delta);
+        }
+        if !non_terminal.is_empty() {
+            accumulator
+                .push_deltas(&non_terminal)
+                .map_err(|err| err.into_response_plugin_error())?;
         }
         return Err(error);
     }
@@ -412,7 +407,11 @@ fn emit_deltas(
     for delta in deltas {
         host.emit_delta(delta)?;
         *produced_output |= is_model_output(delta);
-        accumulator.apply(delta);
+    }
+    if !deltas.is_empty() {
+        accumulator
+            .push_deltas(deltas)
+            .map_err(|err| err.into_response_plugin_error())?;
     }
     if let Some((kind, status)) = terminal {
         let failure = PluginError {
@@ -480,7 +479,7 @@ fn resolve_assignment(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
             url: endpoint(provider, ASSIGN_MODEL_PATH),
-            headers: crate::net_fields(connect_headers(token, false)),
+            headers: crate::net_fields(connect_headers(token, false, false)),
             body: encode_assign_model_request_with_platform(
                 token,
                 router_uid,
@@ -520,7 +519,7 @@ fn resolve_assignment(
     });
     if required && assignment.is_none() {
         return Err(common::model_error(
-            stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+            stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError,
             format!("Devin AssignModel({router_uid}) returned an empty assignment"),
         ));
     }
@@ -569,12 +568,7 @@ fn discover(
         )
     })?;
 
-    let mut selectors: Vec<String> = entries.iter().map(|entry| entry.selector.clone()).collect();
-    for selector in STATIC_MODELS {
-        if !selectors.iter().any(|current| current == selector) {
-            selectors.push((*selector).to_string());
-        }
-    }
+    let selectors: Vec<String> = entries.iter().map(|entry| entry.selector.clone()).collect();
     let models = family::group_families(&selectors, &entries)
         .iter()
         .map(family::discovered_model)
@@ -624,42 +618,43 @@ fn session_token(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
     .ok_or_else(|| error(ErrorKind::Auth, "Devin session token is missing"))
 }
 
-fn connect_headers(token: &str, streaming: bool) -> Vec<(String, String)> {
-    let trace = uuid::Uuid::new_v4().simple().to_string();
-    let span = uuid::Uuid::new_v4().simple().to_string();
+fn connect_headers(token: &str, streaming: bool, compressed: bool) -> Vec<(String, String)> {
     if streaming {
-        return vec![
+        let trace = uuid::Uuid::new_v4().simple().to_string();
+        let span = uuid::Uuid::new_v4().simple().to_string();
+        let mut headers = vec![
             ("authorization".into(), format!("Basic {token}-{token}")),
             ("sentry-trace".into(), format!("{trace}-{}-1", &span[..16])),
+        ];
+        if compressed {
+            headers.push(("connect-content-encoding".into(), "gzip".into()));
+        }
+        headers.extend([
             ("content-type".into(), "application/connect+proto".into()),
             ("connect-protocol-version".into(), "1".into()),
             ("accept".into(), "*/*".into()),
+            ("accept-encoding".into(), "gzip".into()),
             ("host".into(), String::new()),
             ("content-length".into(), String::new()),
-        ];
+        ]);
+        return headers;
     }
     vec![
-        (
-            "content-type".into(),
-            if streaming {
-                "application/connect+proto".into()
-            } else {
-                "application/proto".into()
-            },
-        ),
-        ("connect-protocol-version".into(), "1".into()),
-        ("sentry-trace".into(), format!("{trace}-{}-1", &span[..16])),
-        ("accept".into(), "*/*".into()),
         ("authorization".into(), format!("Basic {token}-{token}")),
+        ("content-type".into(), "application/proto".into()),
+        ("connect-protocol-version".into(), "1".into()),
+        ("accept".into(), "*/*".into()),
+        ("accept-encoding".into(), "gzip".into()),
     ]
 }
 
 fn catalog_headers(token: &str) -> Vec<(String, String)> {
     vec![
+        ("authorization".into(), format!("Basic {token}-{token}")),
         ("content-type".into(), "application/proto".into()),
         ("connect-protocol-version".into(), "1".into()),
         ("accept".into(), "*/*".into()),
-        ("authorization".into(), format!("Basic {token}-{token}")),
+        ("accept-encoding".into(), "gzip".into()),
     ]
 }
 
@@ -931,24 +926,45 @@ mod session_tests {
 
     #[test]
     fn interactive_inference_headers_match_cli_order() {
-        let headers = connect_headers("token", true);
-        let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
+        let plain = connect_headers("token", true, false);
+        let plain_names: Vec<&str> = plain.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
-            names,
+            plain_names,
             [
                 "authorization",
                 "sentry-trace",
                 "content-type",
                 "connect-protocol-version",
                 "accept",
+                "accept-encoding",
                 "host",
-                "content-length"
+                "content-length",
             ]
         );
-        assert_eq!(headers[0].1, "Basic token-token");
-        assert_eq!(headers[2].1, "application/connect+proto");
-        assert!(headers[5].1.is_empty());
-        assert!(headers[6].1.is_empty());
+        assert_eq!(plain[0].1, "Basic token-token");
+        assert_eq!(plain[2].1, "application/connect+proto");
+        assert_eq!(plain[5].1, "gzip");
+        assert!(plain[6].1.is_empty());
+        assert!(plain[7].1.is_empty());
+
+        let compressed = connect_headers("token", true, true);
+        let compressed_names: Vec<&str> =
+            compressed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            compressed_names,
+            [
+                "authorization",
+                "sentry-trace",
+                "connect-content-encoding",
+                "content-type",
+                "connect-protocol-version",
+                "accept",
+                "accept-encoding",
+                "host",
+                "content-length",
+            ]
+        );
+        assert_eq!(compressed[2].1, "gzip");
     }
 
     #[test]
@@ -999,7 +1015,7 @@ mod session_tests {
 
     #[test]
     fn errors_before_stream_output_return_without_committing_terminal_events() {
-        use stravia_runtime_contract::protocol::ir::AiError;
+        use stravia_protocol_contract::protocol::ir::AiError;
         for rejected in [false, true] {
             let deltas = [AiStreamDelta::StreamError {
                 error: AiError::new(AiErrorKind::InvalidRequest, "rejected"),
@@ -1067,7 +1083,7 @@ mod session_tests {
 
     fn wire_step(shape: &SessionShape) -> Option<u64> {
         use crate::codec::devin_connect::proto::parse_fields;
-        let request = stravia_runtime_contract::protocol::ir::AiRequest::new("swe-2", Vec::new());
+        let request = stravia_protocol_contract::protocol::ir::AiRequest::new("swe-2", Vec::new());
         let body = encode_prepared_request(
             &request,
             "test-credential",

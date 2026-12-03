@@ -99,7 +99,7 @@ pub fn render_history_marker(marker: &HistoryMarker) -> String {
 }
 
 pub(crate) fn render_history_marker_reference(reference: &str) -> String {
-    format!("{HISTORY_MARKER_PREFIX}{reference}{HISTORY_MARKER_SUFFIX}\n")
+    render_history_marker_token(reference)
 }
 
 /// Responses `reasoning.encrypted_content` is the one reasoning slot that stateless clients
@@ -407,6 +407,10 @@ fn strip_markers(text: &str) -> (String, Vec<String>) {
         }
     }
     (cleaned.trim_matches('\n').to_owned(), references)
+}
+
+pub(crate) fn strip_markers_text(text: &str) -> String {
+    strip_markers(text).0
 }
 
 fn private_references(text: &str, include_projections: bool) -> Vec<String> {
@@ -989,6 +993,7 @@ pub async fn resolve_request_markers(
     let mut cache = HashMap::new();
     let mut resolved_items = Vec::with_capacity(parsed_items.len());
     let mut legacy_duplicate_candidate: Option<AiItem> = None;
+    let mut items_modified = false;
     let mut summary = MarkerResolution {
         source_item_gaps: Vec::with_capacity(parsed_items.len() + 1),
         ..Default::default()
@@ -1008,6 +1013,7 @@ pub async fn resolve_request_markers(
             })
         {
             legacy_duplicate_candidate = None;
+            items_modified = true;
             summary.source_item_gaps.push(resolved_items.len());
             continue;
         }
@@ -1019,6 +1025,7 @@ pub async fn resolve_request_markers(
                 atoms,
                 had_marker,
             } => {
+                items_modified = true;
                 if had_marker {
                     legacy_duplicate_candidate = legacy_cleaned_item(&original, &atoms);
                 }
@@ -1041,6 +1048,13 @@ pub async fn resolve_request_markers(
         summary.source_item_gaps.push(resolved_items.len());
     }
     request.items = resolved_items;
+    if items_modified {
+        request
+            .meta
+            .vendor
+            .ingress
+            .remove("__anthropic_raw_messages");
+    }
     Ok(summary)
 }
 
@@ -1274,9 +1288,14 @@ mod tests {
             activity: "Searching the web".into(),
         };
         let rendered = render_history_marker(&marker);
-        assert_eq!(rendered, "<!--sh:abcdefghijklmnopqrstuvwxyzab-->\n");
+        assert_eq!(rendered, "<!--sh:abcdefghijklmnopqrstuvwxyzab-->");
         assert_eq!(
             strip_markers(&rendered),
+            (String::new(), vec![REFERENCE.into()])
+        );
+        // Legacy outputs carried a trailing newline; stripping stays backward-compatible.
+        assert_eq!(
+            strip_markers(&format!("{rendered}\n")),
             (String::new(), vec![REFERENCE.into()])
         );
     }

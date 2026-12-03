@@ -16,10 +16,8 @@ mod messages {
 }
 mod openai;
 
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_protocol_codec::transform::{EncodedRequest, ProtocolTransform};
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest, AiStreamDelta};
-use stravia_vendor_common::common;
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, AiRequest, AiStreamDelta};
+use stravia_vendor_common::{EncodedRequest, common};
 #[cfg(test)]
 use stravia_vendor_sdk::DefaultModelsSource;
 #[cfg(target_arch = "wasm32")]
@@ -43,6 +41,10 @@ fn net_options() -> stravia_vendor_sdk::net::Options {
     options.shape("default").expect("default shape is valid");
     options
 }
+
+/// OpenCode Console / Go 要求客户端使用自有名称与版本标识自身，而非通用 SDK/HTTP 库名。
+/// https://opencode.ai/docs/console/go#where-can-i-use-it
+pub(crate) const OPENCODE_USER_AGENT: &str = concat!("Stravia/", env!("CARGO_PKG_VERSION"));
 
 /// Profiles statically owned by this vendor — not catalog entries. `custom`
 /// is the merged profile covering every selectable egress protocol.
@@ -105,6 +107,36 @@ fn is_static_profile(provider_id: &str) -> bool {
             | "watsonx"
     ) || INTERNAL_PROVIDER_IDS.contains(&provider_id)
         || metadata::CATALOG_VENDOR_IDS.contains(&provider_id)
+}
+
+/// 给既有模型追加 `media_image` 能力；若该模型原本未显式声明任何操作能力且
+/// 支持文本输出（或未声明输出模态），同时补上 `infer`，避免把原本可用的推理
+/// 模型收窄成纯生图模型。
+pub(crate) fn add_media_image_capability(model: &mut stravia_vendor_sdk::DiscoveredModel) {
+    let has_operation_capability = model.capabilities.iter().any(|capability| {
+        matches!(
+            capability.as_str(),
+            "infer" | "search" | "media_image" | "image_output"
+        )
+    });
+    let outputs_text = model
+        .metadata
+        .get("modalities")
+        .and_then(|modalities| modalities.get("output"))
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(|list| list.iter().any(|value| value.as_str() == Some("text")));
+    if !has_operation_capability && outputs_text {
+        model.capabilities.push(Capability::Infer.as_str().into());
+    }
+    if !model
+        .capabilities
+        .iter()
+        .any(|capability| capability == Capability::MediaImage.as_str())
+    {
+        model
+            .capabilities
+            .push(Capability::MediaImage.as_str().into());
+    }
 }
 
 fn add_allowance_capabilities(mut descriptor: ProviderDescriptor) -> ProviderDescriptor {
@@ -189,7 +221,7 @@ pub fn select_protocol(
 }
 
 fn azure_endpoint() -> String {
-    stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string()
+    stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string()
 }
 
 pub fn check_connection(
@@ -398,12 +430,31 @@ pub(crate) fn encode_inference_request(
     protocol: &str,
     mut request: AiRequest,
 ) -> Result<EncodedRequest, PluginError> {
+    stravia_vendor_common::ensure_native_platform();
     request.normalize_parameters();
     let Some(adapter) = codec::adapter(protocol) else {
         return common::encode_inference_request(protocol, request);
     };
-    ProtocolTransform::encode_request_with(adapter, request)
-        .map_err(common::map_request_transform_error)
+    let endpoint = adapter.id();
+    stravia_vendor_sdk::codec::prune_request(
+        &endpoint.to_string(),
+        adapter.capabilities(),
+        &mut request,
+    )
+    .map_err(|err| err.into_request_plugin_error())?;
+    let path = adapter.request_path(&request.model, request.stream.enabled);
+    let (body, headers) = adapter.encode_request(request).map_err(|source| {
+        common::plugin_error(
+            ErrorKind::Invalid,
+            format!("failed to encode {endpoint} request: {source}"),
+        )
+    })?;
+    Ok(EncodedRequest {
+        path,
+        headers,
+        body,
+        metadata: None,
+    })
 }
 
 pub(crate) fn decode_inference(
@@ -417,24 +468,23 @@ pub(crate) fn decode_inference(
         let classify = common::endpoint(protocol)
             .map(|endpoint| generic::inference_error_classifier_for(endpoint.protocol))
             .unwrap_or(generic::no_inference_error_classification);
-        return common::decode_ai_response_with_error_classifier(
+        return common::decode_inference_with_error_classifier(
             host,
             protocol,
             response,
             common::HttpResponseMode::HeaderDetected,
             classify,
-        )
-        .map(Box::new)
-        .map(OperationOutput::Infer);
+        );
     };
     decode_inference_with_adapter(host, adapter, response)
 }
 
 pub(crate) fn decode_inference_with_adapter(
     host: &GuestHost,
-    adapter: &dyn stravia_protocol_codec::transform::ProtocolAdapter,
+    adapter: &dyn codec::PrivateAdapter,
     response: stravia_vendor_sdk::net::HttpResponse,
 ) -> Result<OperationOutput, PluginError> {
+    stravia_vendor_common::ensure_native_platform();
     let classify = generic::inference_error_classifier_for(adapter.id().protocol);
     let status = response.status()?;
     let headers = response.headers()?;
@@ -459,25 +509,23 @@ pub(crate) fn decode_inference_with_adapter(
             || value.contains("application/vnd.amazon.eventstream")
     });
     let complete = if streaming {
-        let mut decoder = ProtocolTransform::decode_stream_with(adapter)
-            .map_err(common::map_response_transform_error)?;
-        let mut accumulator = StreamResponseAccumulator::default();
+        let mut decoder = adapter.open_stream_decoder()?;
+        let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
+            .map_err(|err| err.into_response_plugin_error())?;
         // 与 vendor-common 的 saw_response_event 语义一致：推理拒绝只允许
         // 发生在任何响应输出之前，否则剥离重试会重放已发出的内容。
         let mut saw_response_event = false;
         while let Some(chunk) = response.read_body()? {
-            let deltas = decoder
-                .decode_chunk(&chunk)
-                .map_err(common::map_response_transform_error)?;
+            let deltas = decoder.decode_chunk(&chunk)?;
             classify_stream_deltas(&deltas, &mut saw_response_event, classify)?;
             common::emit_deltas(host, &mut accumulator, &deltas)?;
         }
-        let deltas = decoder
-            .finish()
-            .map_err(common::map_response_transform_error)?;
+        let deltas = decoder.finish()?;
         classify_stream_deltas(&deltas, &mut saw_response_event, classify)?;
         common::emit_deltas(host, &mut accumulator, &deltas)?;
-        let complete = accumulator.into_ai_response();
+        let complete = accumulator
+            .finish()
+            .map_err(|err| err.into_response_plugin_error())?;
         host.emit_completed(&complete)?;
         complete
     } else {
@@ -488,8 +536,15 @@ pub(crate) fn decode_inference_with_adapter(
                 format!("upstream returned invalid JSON: {error}"),
             )
         })?;
-        ProtocolTransform::decode_response_with(adapter, value)
-            .map_err(common::map_response_transform_error)?
+        let mut decoded = adapter.decode_response(value).map_err(|source| {
+            common::model_error(
+                AiErrorKind::ServerError,
+                format!("failed to decode {} response: {source}", adapter.id()),
+            )
+        })?;
+        stravia_vendor_sdk::codec::normalize_response_reasoning(&mut decoded)
+            .map_err(|err| err.into_response_plugin_error())?;
+        decoded
     };
     Ok(OperationOutput::Infer(Box::new(complete)))
 }
@@ -599,7 +654,7 @@ mod tests {
     #[test]
     fn fallback_manifest_preserves_every_bundled_catalog_profile() {
         let descriptor = descriptor();
-        descriptor.validate().expect("valid base descriptor");
+        stravia_vendor_runtime::validate_descriptor(&descriptor).expect("valid base descriptor");
         assert_eq!(
             descriptor.providers.len(),
             metadata::bundled_catalog_profiles().len() + INTERNAL_PROVIDER_IDS.len()
@@ -713,9 +768,7 @@ mod tests {
             }));
         let request = AiRequest::new(
             "gpt-4o",
-            vec![stravia_runtime_contract::protocol::ir::AiItem::output_text(
-                "hello",
-            )],
+            vec![stravia_protocol_contract::protocol::ir::AiItem::output_text("hello")],
         );
 
         assert!(

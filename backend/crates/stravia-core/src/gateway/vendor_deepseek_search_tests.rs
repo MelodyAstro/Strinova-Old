@@ -43,8 +43,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
     .await?;
 
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let (_gateway_directory, gateway) = gateway_for_storage(
         &server,
         &[],
@@ -68,7 +67,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
                 value: "deepseek-search-test-secret".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
 
@@ -94,6 +93,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: Some(ThinkingLevel::Off),
@@ -122,6 +122,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: Some(ThinkingLevel::Off),
@@ -129,7 +130,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
         })
         .await?;
 
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -138,8 +139,6 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;
@@ -156,18 +155,16 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
 
-    let (_, mut tools) = stravia_web_search::builtin_extensions(Arc::new(
-        crate::web_search::host::SearchHost(gateway.clone()),
-    ));
-    let reader = crate::mcp::read::ReadTool::new(&gateway, &mut tools)?;
+    let reader = crate::mcp::read::ReadTool::new(&gateway);
 
     let run_search = |request_id: &str| {
-        reader.execute_result(
+        reader.execute(
             json!({"path": "stravia://search", "body": {"question": "What is DeepSeek Flash?"}}),
             ToolExecutionContext {
                 request_id: request_id.into(),
@@ -298,7 +295,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             },
             credential: ProviderCredentialInput::ApiKey { value: api_key },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await?;
 
@@ -323,6 +320,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: Some(ThinkingLevel::Off),
@@ -330,7 +328,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
         })
         .await?;
 
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -339,8 +337,6 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;
@@ -357,18 +353,16 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
 
-    let (_, mut tools) = stravia_web_search::builtin_extensions(Arc::new(
-        crate::web_search::host::SearchHost(gateway.clone()),
-    ));
-    let reader = crate::mcp::read::ReadTool::new(&gateway, &mut tools)?;
+    let reader = crate::mcp::read::ReadTool::new(&gateway);
 
     let run = |id: &str, question: &str| {
-        reader.execute_result(
+        reader.execute(
             json!({"path": "stravia://search", "body": {"question": question}}),
             ToolExecutionContext {
                 request_id: id.into(),

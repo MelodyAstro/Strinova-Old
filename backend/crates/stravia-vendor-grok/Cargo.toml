@@ -3,7 +3,7 @@ name = "stravia-vendor-grok"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file = "../../../LICENSE-PLUGINS"
 description = "Dedicated xAI Grok OAuth Wasm vendor guest"
 publish = false
 
@@ -16,8 +16,7 @@ workspace = true
 [dependencies]
 stravia-vendor-sdk = { workspace = true }
 stravia-vendor-common = { workspace = true }
-stravia-protocol-codec = { workspace = true }
-stravia-runtime-contract = { workspace = true }
+stravia-protocol-contract = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true, features = ["clock", "std"] }
 semver = { workspace = true }

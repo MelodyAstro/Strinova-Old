@@ -101,7 +101,7 @@ const existingProvider: Provider = {
   channel: 'default',
   protocol: 'openai',
   base_url: 'https://existing.example.com',
-  use_proxy: false,
+  proxy_mode: 'none',
   vendor_options: { region: 'us' },
   configured_credential_fields: ['api_key'],
   is_enabled: true,
@@ -130,7 +130,7 @@ function createController(
     binds: [] as { provider: Provider; sessionId: string }[],
     cancels: 0,
     consumes: 0,
-    proxyUpdates: [] as boolean[],
+    proxyUpdates: [] as string[],
     saved: [] as Provider[],
     savedWhileSubmitting: [] as boolean[],
     partials: [] as { provider: Provider; error: unknown }[],
@@ -140,7 +140,7 @@ function createController(
       name: 'Draft Name',
       baseUrl: ' https://raw.example.com ',
       protocol: '',
-      useProxy: false,
+      proxyMode: 'none',
       values: { api_key: 'sk-test', region: 'us' },
       ...init.fields,
     },
@@ -173,8 +173,8 @@ function createController(
       consume: () => {
         calls.consumes += 1
       },
-      updateProxy: (useProxy) => {
-        calls.proxyUpdates.push(useProxy)
+      updateProxy: (proxyMode) => {
+        calls.proxyUpdates.push(proxyMode)
         return Promise.resolve()
       },
     },
@@ -208,7 +208,7 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
-  test('ready auto-submits once across duplicate reports and concurrent submit', async () => {
+  test('ready records oauth session without auto-submitting until explicit submit', async () => {
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
     const { controller, calls, savedSignal } = createController({
@@ -219,11 +219,18 @@ describe('provider connection draft', () => {
     })
 
     controller.oauthStateChanged('oauth-1', true)
-    await writeInvoked.promise
     controller.oauthStateChanged('oauth-1', true)
+    expect(calls.writes).toHaveLength(0)
+    expect(controller.snapshot.oauthSessionId).toBe('oauth-1')
+    expect(controller.snapshot.oauthReady).toBe(true)
+    expect(controller.snapshot.submitting).toBe(false)
+
+    const submit = controller.submit()
+    await writeInvoked.promise
     expect(await controller.submit()).toBe('ignored')
     writeRequest.resolve(savedProvider)
     await savedSignal.promise
+    expect(await submit).toBe('saved')
 
     expect(calls.writes).toHaveLength(1)
     expect(calls.writes[0].sessionId).toBe('oauth-1')

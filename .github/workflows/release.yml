@@ -5,11 +5,6 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      skip_checks:
-        description: Skip CI verification before dry-run build (workflow_dispatch only)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -23,25 +18,26 @@ env:
   RUST_VERSION: "1.99.1"
   BUN_VERSION: "1.4.2"
   TASK_VERSION: "3.52.0"
+  PI_CODING_AGENT_VERSION: "1.7.0"
   PATCH_CRATE_VERSION: "0.1.13"
   SCCACHE_VERSION: "0.10.0"
   CARGO_XWIN_VERSION: "0.22.0"
   APPLE_CODESIGN_VERSION: "0.29.0"
   XWIN_VERSION: "16"
-  CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || (github.server_url == 'https://github.com' && 'ghcr.io' || 'codeberg.org') }}
-  IMAGE_NAME: ${{ vars.CONTAINER_IMAGE_NAME || format('{0}/{1}', vars.CONTAINER_REGISTRY || (github.server_url == 'https://github.com' && 'ghcr.io' || 'codeberg.org'), github.repository) }}
+  # Fallback cap for local disk sccache archives when no remote sccache backend is configured.
+  SCCACHE_CACHE_SIZE: "5G"
+  GITHUB_RELEASE_REPOSITORY: ${{ vars.RELEASE_GITHUB_REPOSITORY || 'Stravia-AI/StraviaPlatform' }}
+  GITHUB_RELEASE_SERVER_URL: https://github.com
+  GITHUB_RELEASE_API_URL: https://api.github.com
+  CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+  IMAGE_NAME: ${{ vars.CONTAINER_IMAGE_NAME || 'ghcr.io/stravia-ai/straviaplatform' }}
+  CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME || 'stravia-platform' }}
 
 jobs:
-  checks:
-    name: Release checks
-    if: github.event_name != 'workflow_dispatch' || !inputs.skip_checks
-    uses: ./.github/workflows/ci.yml
-
   prepare:
     name: Validate release inputs
-    needs: checks
-    if: ${{ !cancelled() && (needs.checks.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks)) }}
-    runs-on: ubuntu-24.04
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.release.outputs.publish }}
       tag: ${{ steps.release.outputs.tag }}
@@ -51,11 +47,34 @@ jobs:
       prerelease: ${{ steps.release.outputs.prerelease }}
       published_at: ${{ steps.release.outputs.published_at }}
       include_macos: ${{ steps.release.outputs.include_macos }}
+      notes_source: ${{ steps.notes_source.outputs.source }}
+      base_tag: ${{ steps.notes_source.outputs.base_tag }}
     steps:
       - name: Checkout complete history
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      - name: Require GitHub release, registry, and Cachix credentials
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          REGISTRY_PASS: ${{ secrets.CONTAINER_REGISTRY_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          [[ -n "${RELEASE_GITHUB_TOKEN}" ]] || {
+            echo 'Missing RELEASE_GITHUB_TOKEN secret for GitHub release publication' >&2
+            exit 1
+          }
+          [[ -n "${REGISTRY_PASS}" ]] || {
+            echo 'Missing CONTAINER_REGISTRY_TOKEN (or RELEASE_GITHUB_TOKEN) secret for container image publication' >&2
+            exit 1
+          }
+          [[ -n "${CACHIX_AUTH_TOKEN}" ]] || {
+            echo 'Missing CACHIX_AUTH_TOKEN secret for NixOS binary cache publication' >&2
+            exit 1
+          }
 
       - name: Require bundled plugin catalog public key
         if: github.event_name == 'push'
@@ -152,58 +171,193 @@ jobs:
                   output.write(f"{key}={value}\n")
           PY
 
-  build-vendor-plugins:
-    name: Standalone vendor plugins (wasm32-wasip2)
+      - name: Resolve release notes source and baseline tag
+        id: notes_source
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          base_tag="$(python3 .github/scripts/release_notes.py resolve-base --tag "${TAG_NAME}")"
+          echo "base_tag=${base_tag}" >> "$GITHUB_OUTPUT"
+
+          draft_notes="${RUNNER_TEMP}/draft-notes.md"
+          if python3 .github/scripts/release_api.py get-notes \
+            --platform github \
+            --tag "${TAG_NAME}" \
+            --output "${draft_notes}"; then
+            python3 .github/scripts/release_notes.py validate --file "${draft_notes}"
+            echo "source=draft" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_notes="${RUNNER_TEMP}/tag-notes.md"
+          if python3 .github/scripts/release_notes.py extract-tag-notes \
+            --tag "${TAG_NAME}" \
+            --output "${tag_notes}"; then
+            python3 .github/scripts/release_notes.py validate --file "${tag_notes}"
+            echo "source=tag" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          [[ -n "${RELEASE_NOTES_API_KEY}" ]] || {
+            echo 'Missing RELEASE_NOTES_API_KEY secret (and neither GitHub Draft nor annotated tag provides bilingual-v1 release notes)' >&2
+            exit 1
+          }
+          echo "source=pi" >> "$GITHUB_OUTPUT"
+
+  build-shared-assets:
+    name: Build shared WebUI & bundled base vendor once
     needs: prepare
-    runs-on: ubuntu-24.04
-    outputs:
-      has_plugins: ${{ steps.select.outputs.has_plugins }}
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Bootstrap Linux x64 toolchain
+        id: bootstrap
+        env:
+          RUST_TARGETS: "wasm32-wasip2"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.bun/install/cache
+          key: deps-bun-v2-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            deps-bun-v2-
+
+      - name: Restore Linux x64 wasm sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-shared
+          restore-keys: |
+            sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-x64-wasm-
+
+      - name: Restore compiled Wasm vendor plugins
+        id: vendor-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
+            .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
+          key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
+
+      - name: Build WebUI dist and bundled base Wasm vendor once
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: |
+          bash .github/scripts/prepare_cargo_deps.sh
+          task install:web
+          task build:web
+          task build:vendors
+
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux x64 wasm sccache (rolling)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-shared
+
+      - name: Upload shared release build inputs
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: release-shared-assets
+          path: |
+            frontend/stravia-webui/dist
+            target/vendor-plugins
+          if-no-files-found: error
+          retention-days: 1
+
+  build-vendor-plugins:
+    name: Standalone vendor plugins (wasm32-wasip2)
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    outputs:
+      has_plugins: ${{ steps.select.outputs.has_plugins }}
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Select changed plugins
         id: select
         env:
-          FORGEJO_API_URL: ${{ github.api_url }}
-          FORGEJO_REPOSITORY: ${{ github.repository }}
-          FORGEJO_TOKEN: ${{ github.token }}
+          FORGEJO_API_URL: ""
+          FORGEJO_REPOSITORY: ""
+          FORGEJO_TOKEN: ""
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           PUBLISH: ${{ needs.prepare.outputs.publish }}
         run: python3 .github/scripts/select_vendor_plugins.py
 
       - name: Upload selection marker
-        uses: actions/upload-artifact@v7
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: vendor-plugin-selection
           path: stravia-plugin-selection-v1.json
           if-no-files-found: error
           retention-days: 7
 
-      - name: Detect persistent host cache volume
-        id: host-cache
+      - name: Download shared bundled base vendor
         if: steps.select.outputs.has_plugins == 'true'
-        shell: bash
-        run: |
-          if [[ -d "${CI_CACHE_DIR:-/ci-cache}" && -w "${CI_CACHE_DIR:-/ci-cache}" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Rust toolchain binaries (rustup, patch-crate, sccache, bun, task)
-        if: steps.select.outputs.has_plugins == 'true' && steps.host-cache.outputs.enabled != 'true'
-        uses: actions/cache@v6
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
-          path: |
-            ~/.rustup
-            ~/.cargo/bin
-            ~/.bun/bin
-            ~/.local/bin
-          key: toolchain-rust-${{ env.RUST_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-bun${{ env.BUN_VERSION }}-task${{ env.TASK_VERSION }}-wasip2-v1-release-plugins
-          restore-keys: |
-            toolchain-rust-${{ env.RUST_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-bun${{ env.BUN_VERSION }}-task${{ env.TASK_VERSION }}-wasip2-v1-
+          name: release-shared-assets
+          path: .
 
       - name: Bootstrap Linux x64 toolchain
         id: bootstrap
@@ -213,22 +367,37 @@ jobs:
           RUST_TARGETS: "wasm32-wasip2"
         run: bash .github/scripts/bootstrap_toolchain.sh
 
-      - name: Cache Cargo and sccache
-        if: steps.select.outputs.has_plugins == 'true' && steps.bootstrap.outputs.host_cache != 'true'
-        uses: actions/cache@v6
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        if: steps.select.outputs.has_plugins == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.cache/sccache
-          key: release-plugins-v1-${{ hashFiles('Cargo.lock', 'patches/*+*.patch', '.cargo/config.toml') }}
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
           restore-keys: |
-            release-plugins-v1-
+            deps-cargo-v2-
+
+      - name: Restore Linux x64 wasm sccache (rolling)
+        id: sccache-cache
+        if: steps.select.outputs.has_plugins == 'true' && steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-plugins
+          restore-keys: |
+            sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-x64-wasm-
 
       - name: Prepare patched crates
         if: steps.select.outputs.has_plugins == 'true'
-        run: task prepare:crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
 
       - name: Build standalone plugins
         if: steps.select.outputs.has_plugins == 'true'
@@ -280,9 +449,9 @@ jobs:
           Path("plugin-input.json").write_text(json.dumps(declarations))
           PY
 
-      - name: Prepare builtin components for catalog tool
+      - name: Verify prebuilt bundled base vendor exists
         if: steps.select.outputs.has_plugins == 'true'
-        run: task build:vendors
+        run: test -s target/vendor-plugins/manifest.json
 
       - name: Generate catalog and compressed assets
         if: steps.select.outputs.has_plugins == 'true'
@@ -292,7 +461,9 @@ jobs:
           PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
           REPOSITORY_ID: ${{ vars.OFFICIAL_REPOSITORY_ID || '1350654373' }}
         run: |
-          cargo run --release -p stravia-devtools --bin stravia-tools -- plugin-catalog \
+          # Use dev profile (dependencies stay opt-level=3 per Cargo.toml, workspace avoids thin-LTO/CGU=1
+          # rebuilds and reuses warm CI dev sccache).
+          cargo run --locked -p stravia-devtools --bin stravia-tools -- plugin-catalog \
             --repository-id "${REPOSITORY_ID}" --release-tag "${RELEASE_TAG}" \
             --host-version-req ">=${RELEASE_VERSION}" --published-at "${PUBLISHED_AT}" \
             --input plugin-input.json --output dist
@@ -316,234 +487,101 @@ jobs:
 
       - name: Upload dedicated plugin assets
         if: steps.select.outputs.has_plugins == 'true'
-        uses: actions/upload-artifact@v7
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: vendor-plugins
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
-  build-server:
-    name: Server cross-build (${{ matrix.suffix }})
-    needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suffix: linux-x86_64-gnu
-            target: x86_64-unknown-linux-gnu
-            kind: linux-native
-            binary: target/x86_64-unknown-linux-gnu/release/stravia-server
-            archive: tar.gz
-          - suffix: linux-aarch64-gnu
-            target: aarch64-unknown-linux-gnu
-            kind: linux-arm64
-            binary: target/aarch64-unknown-linux-gnu/release/stravia-server
-            archive: tar.gz
-          - suffix: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            kind: windows-xwin
-            binary: target/x86_64-pc-windows-msvc/release/stravia-server.exe
-            archive: zip
-          - suffix: windows-aarch64
-            target: aarch64-pc-windows-msvc
-            kind: windows-xwin
-            binary: target/aarch64-pc-windows-msvc/release/stravia-server.exe
-            archive: zip
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always() && steps.select.outputs.has_plugins == 'true'
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux x64 wasm sccache (rolling)
+        if: always() && steps.select.outputs.has_plugins == 'true' && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-plugins
+
+  # Combined Linux x64 build: compiles stravia-server (x64), stravia-desktop AppImage (x64),
+  # and stravia-server (arm64 cross) in one container to reuse stravia-core, sccache, and WebUI dist.
+  build-linux-x64:
+    name: Linux builds (x64 server + x64 desktop + arm64 server)
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Detect persistent host cache volume
-        id: host-cache
-        shell: bash
-        run: |
-          if [[ -d "${CI_CACHE_DIR:-/ci-cache}" && -w "${CI_CACHE_DIR:-/ci-cache}" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Rust cross-compile toolchain binaries
-        if: steps.host-cache.outputs.enabled != 'true'
-        uses: actions/cache@v6
+      - name: Download shared WebUI dist & bundled vendors
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
-          path: |
-            ~/.rustup
-            ~/.cargo/bin
-            ~/.bun/bin
-            ~/.local/bin
-          key: toolchain-release-server-${{ matrix.suffix }}-${{ env.RUST_VERSION }}-xwin${{ env.CARGO_XWIN_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-v1
-          restore-keys: |
-            toolchain-release-server-${{ matrix.suffix }}-${{ env.RUST_VERSION }}-
-            toolchain-rust-${{ env.RUST_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-bun${{ env.BUN_VERSION }}-task${{ env.TASK_VERSION }}-wasip2-v1-
+          name: release-shared-assets
+          path: .
 
-      - name: Bootstrap Linux x64 cross-compile toolchain
+      - name: Bootstrap Linux x64 desktop + arm64 cross toolchain
         id: bootstrap
         env:
-          NEED_XWIN: ${{ startsWith(matrix.kind, 'windows-') && '1' || '0' }}
-          NEED_LINUX_ARM64: ${{ matrix.kind == 'linux-arm64' && '1' || '0' }}
-          RUST_TARGETS: "wasm32-wasip2 ${{ matrix.target }}"
+          NEED_LINUX_DESKTOP: "1"
+          NEED_LINUX_ARM64: "1"
+          RUST_TARGETS: "x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
         run: bash .github/scripts/bootstrap_toolchain.sh
 
-      - name: Cache Cargo, sccache, Bun, and xwin SDK
-        if: steps.bootstrap.outputs.host_cache != 'true'
-        uses: actions/cache@v6
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.cache/sccache
-            ~/.cache/cargo-xwin
-            ~/.bun/install/cache
-          key: release-server-${{ matrix.suffix }}-v1-${{ hashFiles('Cargo.lock', 'bun.lock', 'patches/*+*.patch', '.cargo/config.toml') }}
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
           restore-keys: |
-            release-server-${{ matrix.suffix }}-v1-
+            deps-cargo-v2-
 
-      - name: Prepare patched crates, WebUI, and bundled vendors
-        run: |
-          task prepare:crates
-          task build:web
-          task build:vendors
-
-      - name: Build server (Linux native)
-        if: matrix.kind == 'linux-native'
-        run: cargo build --locked -p stravia-server --release --target ${{ matrix.target }}
-
-      - name: Build server (Linux aarch64 cross)
-        if: matrix.kind == 'linux-arm64'
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: cargo build --locked -p stravia-server --release --target ${{ matrix.target }}
-
-      - name: Build server (Windows MSVC via cargo-xwin)
-        if: matrix.kind == 'windows-xwin'
-        run: |
-          if [[ "${{ matrix.target }}" == "aarch64-pc-windows-msvc" ]]; then
-            shim_dir="$(mktemp -d)"
-            trap 'rm -rf "${shim_dir}"' EXIT
-            export STRAVIA_REAL_CLANG="$(command -v clang)"
-            cp .github/scripts/xwin_clang_wrapper.sh "${shim_dir}/clang"
-            chmod +x "${shim_dir}/clang"
-            export PATH="${shim_dir}:${PATH}"
-          fi
-          cargo xwin build --locked -p stravia-server --release --target ${{ matrix.target }}
-
-      - name: Package server artifact
-        shell: bash
-        env:
-          ASSET_BASENAME: stravia-server-v${{ needs.prepare.outputs.version }}-${{ matrix.suffix }}
-          BINARY_PATH: ${{ matrix.binary }}
-          ARCHIVE_KIND: ${{ matrix.archive }}
-        run: |
-          set -euo pipefail
-          mkdir -p "package/${ASSET_BASENAME}" dist
-          if [[ "${ARCHIVE_KIND}" == "tar.gz" ]]; then
-            install -m 0755 "${BINARY_PATH}" "package/${ASSET_BASENAME}/stravia-server"
-            install -m 0644 LICENSE "package/${ASSET_BASENAME}/LICENSE"
-            tar -C package -czf "dist/${ASSET_BASENAME}.tar.gz" "${ASSET_BASENAME}"
-          else
-            cp "${BINARY_PATH}" "package/${ASSET_BASENAME}/stravia-server.exe"
-            cp LICENSE "package/${ASSET_BASENAME}/LICENSE"
-            (cd package && zip -r "../dist/${ASSET_BASENAME}.zip" "${ASSET_BASENAME}")
-          fi
-
-      - name: Upload server asset
-        uses: actions/upload-artifact@v7
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          name: server-${{ matrix.suffix }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-
-  build-desktop:
-    name: Desktop build (${{ matrix.suffix }})
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suffix: linux-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            kind: linux-native
-            bundle: appimage
-            bundle_directory: appimage
-          - suffix: linux-aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            kind: linux-native
-            bundle: appimage
-            bundle_directory: appimage
-          - suffix: windows-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-pc-windows-msvc
-            kind: windows-xwin
-            bundle: nsis
-            bundle_directory: nsis
-          - suffix: windows-aarch64
-            runner: ubuntu-24.04
-            target: aarch64-pc-windows-msvc
-            kind: windows-xwin
-            bundle: nsis
-            bundle_directory: nsis
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Detect persistent host cache volume
-        id: host-cache
-        shell: bash
-        run: |
-          if [[ -d "${CI_CACHE_DIR:-/ci-cache}" && -w "${CI_CACHE_DIR:-/ci-cache}" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Rust build toolchain binaries
-        if: steps.host-cache.outputs.enabled != 'true'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.rustup
-            ~/.cargo/bin
-            ~/.bun/bin
-            ~/.local/bin
-          key: toolchain-release-desktop-${{ runner.arch }}-${{ matrix.suffix }}-${{ env.RUST_VERSION }}-xwin${{ env.CARGO_XWIN_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-v1
+          path: ~/.bun/install/cache
+          key: deps-bun-v2-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            toolchain-release-desktop-${{ runner.arch }}-${{ matrix.suffix }}-${{ env.RUST_VERSION }}-
+            deps-bun-v2-
 
-      - name: Bootstrap desktop build toolchain
-        id: bootstrap
-        env:
-          NEED_LINUX_DESKTOP: ${{ startsWith(matrix.kind, 'linux-') && '1' || '0' }}
-          NEED_XWIN: ${{ startsWith(matrix.kind, 'windows-') && '1' || '0' }}
-          RUST_TARGETS: "wasm32-wasip2 ${{ matrix.target }}"
-        run: bash .github/scripts/bootstrap_toolchain.sh
-
-      - name: Cache Cargo, sccache, Bun, and xwin SDK
-        if: steps.bootstrap.outputs.host_cache != 'true'
-        uses: actions/cache@v6
+      - name: Cache Tauri bundling tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cache/sccache
-            ~/.cache/cargo-xwin
-            ~/.bun/install/cache
-          key: release-desktop-${{ runner.arch }}-${{ matrix.suffix }}-v1-${{ hashFiles('Cargo.lock', 'bun.lock', 'patches/*+*.patch', '.cargo/config.toml') }}
+          path: ~/.cache/tauri
+          key: tauri-tools-v1-linux-x86_64-cli2.12.6
           restore-keys: |
-            release-desktop-${{ runner.arch }}-${{ matrix.suffix }}-v1-
+            tauri-tools-v1-linux-x86_64-
+
+      - name: Restore Linux x64 release sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-x64-release-
 
       - name: Validate updater signing credentials
         env:
@@ -551,27 +589,227 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: python3 .github/scripts/configure_updater_signing.py
 
-      - name: Prepare patched crates, WebUI, and bundled vendors
-        run: |
-          task prepare:crates
-          task install:web
-          task build:vendors
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
 
-      - name: Build desktop bundle (Linux native AppImage)
-        if: matrix.kind == 'linux-native'
+      - name: Build & package Linux x86_64 server
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p stravia-server --release --target x86_64-unknown-linux-gnu
+          asset="stravia-server-v${VERSION}-linux-x86_64-gnu"
+          mkdir -p "package/${asset}" dist-server-x64
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
+          install -m 0644 LICENSE "package/${asset}/LICENSE"
+          tar -C package -czf "dist-server-x64/${asset}.tar.gz" "${asset}"
+
+      - name: Build & package Linux x86_64 desktop AppImage (reuses target/ & WebUI dist)
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: task build:desktop CONFIG=tauri.release.conf.json BUNDLES=appimage RUST_TARGET=${{ matrix.target }}
-
-      - name: Build desktop bundle (Windows NSIS via cargo-xwin)
-        if: matrix.kind == 'windows-xwin'
-        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [[ "${{ matrix.target }}" == "aarch64-pc-windows-msvc" ]]; then
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p "${HOME}/.cache/tauri"
+          runtime_file="${HOME}/.cache/tauri/runtime-x86_64"
+          if [[ ! -s "${runtime_file}" ]]; then
+            tmp_runtime="${runtime_file}.tmp.$$"
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              -o "${tmp_runtime}" \
+              "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+            chmod +x "${tmp_runtime}"
+            mv -f "${tmp_runtime}" "${runtime_file}"
+          fi
+          export LDAI_RUNTIME_FILE="${runtime_file}"
+          (
+            cd backend/apps/stravia-desktop
+            bunx --bun @tauri-apps/cli@2.12.6 build \
+              --target x86_64-unknown-linux-gnu \
+              --config tauri.release.conf.json \
+              --config '{"build":{"beforeBuildCommand":""}}' \
+              --bundles appimage -- --locked
+          )
+          mkdir -p dist-desktop-x64
+          bundles=(target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage)
+          if [[ ${#bundles[@]} -ne 1 ]]; then
+            echo "Expected 1 x86_64 AppImage, found ${#bundles[@]}" >&2
+            exit 1
+          fi
+          asset="stravia-desktop-v${VERSION}-linux-x86_64.AppImage"
+          cp "${bundles[0]}" "dist-desktop-x64/${asset}"
+          cp "${bundles[0]}.sig" "dist-desktop-x64/${asset}.sig"
+
+      - name: Build & package Linux aarch64 server (cross)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
+          asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
+          mkdir -p "package/${asset}" dist-server-arm64
+          install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
+          install -m 0644 LICENSE "package/${asset}/LICENSE"
+          tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
+
+      - name: Upload Linux x86_64 server asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: server-linux-x86_64-gnu
+          path: dist-server-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Linux x86_64 desktop asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: desktop-linux-x86_64
+          path: dist-desktop-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Linux aarch64 server asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: server-linux-aarch64-gnu
+          path: dist-server-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux x64 release sccache (rolling, even on build failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
+  # Combined Windows MSVC cross-build per arch: compiles server + desktop NSIS in one container
+  # sharing cargo-xwin SDK, target/<triple>/release/, sccache, and prebuilt WebUI dist.
+  build-windows:
+    name: Windows builds (${{ matrix.suffix }} server + desktop)
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: windows-x86_64
+            target: x86_64-pc-windows-msvc
+          - suffix: windows-aarch64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download shared WebUI dist & bundled vendors
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-shared-assets
+          path: .
+
+      - name: Bootstrap Linux x64 Windows cross-compile toolchain
+        id: bootstrap
+        env:
+          NEED_XWIN: "1"
+          RUST_TARGETS: "${{ matrix.target }}"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.bun/install/cache
+          key: deps-bun-v2-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            deps-bun-v2-
+
+      - name: Cache Tauri bundling tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/tauri
+          key: tauri-tools-v1-${{ matrix.suffix }}-cli2.12.6
+          restore-keys: |
+            tauri-tools-v1-${{ matrix.suffix }}-
+
+      - name: Cache cargo-xwin MSVC CRT & Windows SDK (when not prebuilt in image)
+        if: steps.bootstrap.outputs.xwin_prebuilt != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.XWIN_CACHE_DIR }}
+          key: xwin-msvc-v1-${{ env.XWIN_VERSION }}-${{ env.CARGO_XWIN_VERSION }}
+
+      - name: Restore Windows sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-${{ matrix.suffix }}-
+
+      - name: Validate updater signing credentials
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python3 .github/scripts/configure_updater_signing.py
+
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Build & package Windows server + desktop NSIS (shared target/)
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          SUFFIX: ${{ matrix.suffix }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ "${TARGET_TRIPLE}" == "aarch64-pc-windows-msvc" ]]; then
             shim_dir="$(mktemp -d)"
             trap 'rm -rf "${shim_dir}"' EXIT
             export STRAVIA_REAL_CLANG="$(command -v clang)"
@@ -579,52 +817,321 @@ jobs:
             chmod +x "${shim_dir}/clang"
             export PATH="${shim_dir}:${PATH}"
           fi
-          cd backend/apps/stravia-desktop
-          bunx --bun @tauri-apps/cli@2.12.3 build \
-            --runner cargo-xwin \
-            --target ${{ matrix.target }} \
-            --config tauri.release.conf.json \
-            --bundles nsis -- --locked
 
-      - name: Collect desktop bundle
-        shell: bash
+          cargo xwin build --locked -p stravia-server --release --target "${TARGET_TRIPLE}"
+          server_asset="stravia-server-v${VERSION}-${SUFFIX}"
+          mkdir -p "package/${server_asset}" dist-server
+          cp "target/${TARGET_TRIPLE}/release/stravia-server.exe" "package/${server_asset}/stravia-server.exe"
+          cp LICENSE "package/${server_asset}/LICENSE"
+          (cd package && zip -r "../dist-server/${server_asset}.zip" "${server_asset}")
+
+          (
+            cd backend/apps/stravia-desktop
+            bunx --bun @tauri-apps/cli@2.12.6 build \
+              --runner cargo-xwin \
+              --target "${TARGET_TRIPLE}" \
+              --config tauri.release.conf.json \
+              --config '{"build":{"beforeBuildCommand":""}}' \
+              --bundles nsis -- --locked
+          )
+          mkdir -p dist-desktop
+          bundles=(target/"${TARGET_TRIPLE}"/release/bundle/nsis/*-setup.exe)
+          if [[ ${#bundles[@]} -ne 1 ]]; then
+            echo "Expected 1 NSIS bundle for ${TARGET_TRIPLE}, found ${#bundles[@]}" >&2
+            exit 1
+          fi
+          desktop_asset="stravia-desktop-v${VERSION}-${SUFFIX}-setup.exe"
+          cp "${bundles[0]}" "dist-desktop/${desktop_asset}"
+          cp "${bundles[0]}.sig" "dist-desktop/${desktop_asset}.sig"
+
+      - name: Upload Windows server asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: server-${{ matrix.suffix }}
+          path: dist-server/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Windows desktop asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: desktop-${{ matrix.suffix }}
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
         env:
-          TARGET_TRIPLE: ${{ matrix.target }}
-          BUNDLE_DIR: ${{ matrix.bundle_directory }}
-          IS_WINDOWS: ${{ startsWith(matrix.kind, 'windows-') && '1' || '0' }}
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Windows sccache (rolling, even on build failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
+  # Cross-compile Linux aarch64 desktop binary natively on x86_64 (fast rustc + arm64 multiarch sysroot),
+  # then bundle AppImage using host aarch64 binfmt (only linuxdeploy/appimagetool run under QEMU).
+  build-linux-arm64-desktop:
+    name: Desktop cross-build (linux-aarch64)
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:arm64-desktop
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download shared WebUI dist & bundled vendors
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-shared-assets
+          path: .
+
+      - name: Bootstrap Linux arm64 desktop cross-compile toolchain
+        id: bootstrap
+        env:
+          NEED_LINUX_ARM64: "1"
+          NEED_LINUX_ARM64_DESKTOP: "1"
+          RUST_TARGETS: "aarch64-unknown-linux-gnu"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.bun/install/cache
+          key: deps-bun-v2-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            deps-bun-v2-
+
+      - name: Cache Tauri bundling tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/tauri
+          key: tauri-tools-v1-linux-aarch64-cli2.12.6
+          restore-keys: |
+            tauri-tools-v1-linux-aarch64-
+
+      - name: Restore Linux arm64 sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-arm64-
+
+      - name: Validate updater signing credentials
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python3 .github/scripts/configure_updater_signing.py
+
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Cross-compile & package Linux aarch64 desktop AppImage
+        env:
+          ARCH: aarch64
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          DEB_HOST_MULTIARCH: aarch64-linux-gnu
+          LD_GTK_LIBRARY_PATH: /usr/lib/aarch64-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          OPENSSL_DIR: /usr
+          OPENSSL_LIB_DIR: /usr/lib/aarch64-linux-gnu
+          OPENSSL_INCLUDE_DIR: /usr/include
           VERSION: ${{ needs.prepare.outputs.version }}
-          SUFFIX: ${{ matrix.suffix }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          mkdir -p dist
-          if [[ "${IS_WINDOWS}" == "1" ]]; then
-            bundles=(target/"${TARGET_TRIPLE}"/release/bundle/"${BUNDLE_DIR}"/*-setup.exe)
-            asset="stravia-desktop-v${VERSION}-${SUFFIX}-setup.exe"
-          else
-            bundles=(target/"${TARGET_TRIPLE}"/release/bundle/"${BUNDLE_DIR}"/*.AppImage)
-            asset="stravia-desktop-v${VERSION}-${SUFFIX}.AppImage"
+          cross_tmp=""
+          verify_dir=""
+          cleanup_cross_tmp() {
+            if [[ -n "${cross_tmp}" ]]; then
+              rm -rf "${cross_tmp}"
+            fi
+            if [[ -n "${verify_dir}" ]]; then
+              rm -rf "${verify_dir}"
+            fi
+          }
+          trap cleanup_cross_tmp EXIT
+          if [[ "$(uname -m)" == "x86_64" ]]; then
+            # Inside containers `/proc/sys/fs/binfmt_misc` may be unmounted even when the host kernel
+            # has `fixBinary = true` (F flag) registered. Probe real aarch64 execution directly,
+            # including AppImage Type 2 magic ("AI\x02" at ELF e_ident[8..10]) used by linuxdeploy-aarch64.
+            cross_tmp="$(mktemp -d /tmp/aarch64-cross.XXXXXX)"
+            probe_bin="${cross_tmp}/aarch64-probe"
+            probe_appimage="${cross_tmp}/aarch64-probe-ai2"
+            printf 'int main(void){return 0;}\n' | aarch64-linux-gnu-gcc -static -x c - -o "${probe_bin}"
+            if ! "${probe_bin}" 2>/dev/null; then
+              echo "ERROR: aarch64 binfmt_misc handler (with F/fixBinary flag for containers) is required on x86_64 to run linuxdeploy-aarch64 (enable boot.binfmt.preferStaticEmulators = true on NixOS host)" >&2
+              exit 1
+            fi
+            cp "${probe_bin}" "${probe_appimage}"
+            printf '\x41\x49\x02' | dd of="${probe_appimage}" bs=1 seek=8 count=3 conv=notrunc status=none
+            if ! "${probe_appimage}" 2>/dev/null; then
+              echo "ERROR: aarch64 binfmt_misc handler rejected AppImage Type 2 magic (AI\\x02 at ELF offset 8); register an aarch64-linux-appimage binfmt entry on the host" >&2
+              exit 1
+            fi
+
+            # Host x86_64 `/usr/bin/ldd` only inspects x86_64 dynamic linkers and reports aarch64 ELFs
+            # as "not a dynamic executable", leaving linuxdeploy with zero bundled shared libraries.
+            # Dispatch aarch64 ELFs (e_machine == 0x00b7) to the multiarch arm64 dynamic linker instead.
+            if [[ ! -x /lib/ld-linux-aarch64.so.1 ]]; then
+              echo "ERROR: /lib/ld-linux-aarch64.so.1 missing; install libc6:arm64 before bundling aarch64 AppImage" >&2
+              exit 1
+            fi
+            mkdir -p "${cross_tmp}/bin"
+            cat >"${cross_tmp}/bin/ldd" <<'LDD_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ $# -eq 1 && -f "$1" ]]; then
+            magic="$(od -An -tx1 -N 20 "$1" 2>/dev/null | tr -d ' \n')"
+            if [[ "$magic" == 7f454c460201*b700 ]]; then
+              exec /lib/ld-linux-aarch64.so.1 --list "$1"
+            fi
           fi
+          exec /usr/bin/ldd "$@"
+          LDD_EOF
+            chmod +x "${cross_tmp}/bin/ldd"
+            export PATH="${cross_tmp}/bin:${PATH}"
+          fi
+          mkdir -p "${HOME}/.cache/tauri"
+          runtime_file="${HOME}/.cache/tauri/runtime-aarch64"
+          if [[ ! -s "${runtime_file}" ]]; then
+            tmp_runtime="${runtime_file}.tmp.$$"
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              -o "${tmp_runtime}" \
+              "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64"
+            chmod +x "${tmp_runtime}"
+            mv -f "${tmp_runtime}" "${runtime_file}"
+          fi
+          export LDAI_RUNTIME_FILE="${runtime_file}"
+          (
+            cd backend/apps/stravia-desktop
+            bunx --bun @tauri-apps/cli@2.12.6 build \
+              --target aarch64-unknown-linux-gnu \
+              --config tauri.release.conf.json \
+              --config '{"build":{"beforeBuildCommand":""}}' \
+              --bundles appimage -- --locked
+          )
+          mkdir -p dist
+          bundles=(target/aarch64-unknown-linux-gnu/release/bundle/appimage/*.AppImage)
           if [[ ${#bundles[@]} -ne 1 ]]; then
-            printf 'Expected exactly one bundle in target/%s/release/bundle/%s, found %s\n' \
-              "${TARGET_TRIPLE}" "${BUNDLE_DIR}" "${#bundles[@]}" >&2
+            echo "Expected 1 aarch64 AppImage, found ${#bundles[@]}" >&2
             exit 1
           fi
+          # Verify the built AppImage actually bundled aarch64 desktop binary & shared libraries
+          # without leaking host x86-64 libraries from the cross-compile container.
+          bundle_abs="$(realpath "${bundles[0]}")"
+          verify_dir="$(mktemp -d /tmp/verify-aarch64-appimage.XXXXXX)"
+          (
+            cd "${verify_dir}"
+            "${bundle_abs}" --appimage-extract >/dev/null
+            file_bin="$(file squashfs-root/usr/bin/stravia-desktop)"
+            echo "Bundled binary: ${file_bin}"
+            if [[ "${file_bin}" != *"ARM aarch64"* ]]; then
+              echo "ERROR: bundled stravia-desktop is not ARM aarch64: ${file_bin}" >&2
+              exit 1
+            fi
+            arm64_libs=0
+            x64_libs=0
+            while IFS= read -r -d '' lib; do
+              info="$(file -L "${lib}")"
+              if [[ "${info}" == *"ARM aarch64"* ]]; then
+                arm64_libs=$((arm64_libs + 1))
+              elif [[ "${info}" == *"x86-64"* ]]; then
+                echo "ERROR: host x86-64 library leaked into aarch64 AppImage: ${info}" >&2
+                x64_libs=$((x64_libs + 1))
+              fi
+            done < <(find squashfs-root/usr/lib -type f -name '*.so*' -print0)
+            echo "Verified aarch64 AppImage libraries: arm64=${arm64_libs}, x86_64=${x64_libs}"
+            if [[ "${x64_libs}" -ne 0 ]]; then
+              exit 1
+            fi
+            if [[ "${arm64_libs}" -lt 50 ]]; then
+              echo "ERROR: expected >= 50 ARM aarch64 shared libraries in AppImage, found ${arm64_libs}" >&2
+              exit 1
+            fi
+          )
+          rm -rf "${verify_dir}"
+          asset="stravia-desktop-v${VERSION}-linux-aarch64.AppImage"
           cp "${bundles[0]}" "dist/${asset}"
           cp "${bundles[0]}.sig" "dist/${asset}.sig"
 
-      - name: Upload desktop asset
-        uses: actions/upload-artifact@v7
+      - name: Upload Linux aarch64 desktop asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: desktop-${{ matrix.suffix }}
+          name: desktop-linux-aarch64
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux arm64 sccache (rolling, even on build failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
   build-macos-cross:
     name: Desktop cross-build (${{ matrix.suffix }}, osxcross)
-    needs: prepare
-    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -640,62 +1147,56 @@ jobs:
             cmake_file: .github/cmake/macos-x86_64.cmake
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Detect persistent host cache volume
-        id: host-cache
-        shell: bash
-        run: |
-          if [[ -d "${CI_CACHE_DIR:-/ci-cache}" && -w "${CI_CACHE_DIR:-/ci-cache}" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Rust + rcodesign toolchain binaries
-        if: steps.host-cache.outputs.enabled != 'true'
-        uses: actions/cache@v6
+      - name: Download shared WebUI dist & bundled vendors
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
-          path: |
-            ~/.rustup
-            ~/.cargo/bin
-            ~/.bun/bin
-            ~/.local/bin
-          key: toolchain-macos-${{ matrix.suffix }}-${{ env.RUST_VERSION }}-rcodesign${{ env.APPLE_CODESIGN_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-v1
-          restore-keys: |
-            toolchain-rust-${{ env.RUST_VERSION }}-patch${{ env.PATCH_CRATE_VERSION }}-sccache${{ env.SCCACHE_VERSION }}-bun${{ env.BUN_VERSION }}-task${{ env.TASK_VERSION }}-wasip2-v1-
+          name: release-shared-assets
+          path: .
 
       - name: Restore osxcross toolchain cache (when not prebuilt in image)
-        if: steps.host-cache.outputs.enabled != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /opt/osxcross/target
-          key: osxcross-899260ca-sdk15.5-linux-x64-v1-${{ matrix.suffix }}
+          key: osxcross-899260ca-sdk15.5-linux-x64-v1
           restore-keys: |
-            osxcross-899260ca-sdk15.5-linux-x64-v1-
+            osxcross-899260ca-sdk15.5-linux-x64-v1
 
       - name: Bootstrap Linux x64 macOS cross-compile toolchain (osxcross + MacOSX15.5 SDK)
         id: bootstrap
         env:
+          NEED_BUN: "0"
           NEED_MACOS_CROSS: "1"
-          RUST_TARGETS: "wasm32-wasip2 ${{ matrix.target }}"
+          RUST_TARGETS: "${{ matrix.target }}"
           MACOS_SDK_URL: ${{ vars.MACOS_SDK_URL || 'https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz' }}
           MACOS_SDK_SHA256: ${{ vars.MACOS_SDK_SHA256 || 'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' }}
         run: bash .github/scripts/bootstrap_toolchain.sh
 
-      - name: Cache Cargo, sccache, and Bun
-        if: steps.bootstrap.outputs.host_cache != 'true'
-        uses: actions/cache@v6
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.cache/sccache
-            ~/.bun/install/cache
-          key: release-macos-${{ matrix.suffix }}-v1-${{ hashFiles('Cargo.lock', 'bun.lock', 'patches/*+*.patch', '.cargo/config.toml') }}
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
           restore-keys: |
-            release-macos-${{ matrix.suffix }}-v1-
+            deps-cargo-v2-
+
+      - name: Restore macOS sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-macos-${{ matrix.suffix }}-
 
       - name: Validate updater signing credentials
         env:
@@ -703,16 +1204,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: python3 .github/scripts/configure_updater_signing.py
 
-      - name: Prepare patched crates, WebUI, and bundled vendors
-        run: |
-          task prepare:crates
-          task build:web
-          task build:vendors
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
 
       - name: Cross-compile macOS desktop binary via osxcross
         env:
           CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/${{ matrix.cmake_file }}
-        run: cargo build --locked -p stravia-desktop --release --target ${{ matrix.target }}
+        run: cargo build --locked -p stravia-desktop --release --features tauri/custom-protocol --target ${{ matrix.target }}
 
       - name: Package .app, rcodesign (Hardened Runtime + entitlements), updater archive, and .dmg
         env:
@@ -726,18 +1226,34 @@ jobs:
             --output-dir dist
 
       - name: Upload macOS release assets
-        uses: actions/upload-artifact@v7
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: desktop-${{ matrix.suffix }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save macOS sccache (rolling, even on build failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
   docker-build:
     name: Docker cross-validation (${{ matrix.platform }})
     if: needs.prepare.outputs.publish != 'true'
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -746,16 +1262,27 @@ jobs:
           - platform: linux/arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        if: matrix.platform == 'linux/arm64'
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Check host arm64 BuildKit support
+        if: matrix.platform == 'linux/arm64'
+        id: buildx-check
+        shell: bash
+        run: |
+          if docker buildx inspect --bootstrap | grep -q 'linux/arm64'; then
+            echo "has_arm64=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_arm64=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        if: matrix.platform == 'linux/arm64' && steps.buildx-check.outputs.has_arm64 != 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
 
       - name: Build image via BuildKit cross-compilation without publishing
         env:
@@ -766,7 +1293,7 @@ jobs:
             --platform "${PLATFORM}" \
             --provenance=false \
             --sbom=false \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.source=${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${VERSION}" \
             --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
@@ -776,87 +1303,88 @@ jobs:
     name: Collect release assets
     needs:
       - prepare
-      - build-server
-      - build-desktop
+      - build-linux-x64
+      - build-linux-arm64-desktop
+      - build-windows
       - build-macos-cross
       - build-vendor-plugins
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-server.result == 'success' && needs.build-desktop.result == 'success' && needs.build-vendor-plugins.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
-    runs-on: ubuntu-24.04
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64-desktop.result == 'success' && needs.build-windows.result == 'success' && needs.build-vendor-plugins.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout manifest generator
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download server linux-x86_64-gnu
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: server-linux-x86_64-gnu
           path: release-assets
 
       - name: Download server linux-aarch64-gnu
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: server-linux-aarch64-gnu
           path: release-assets
 
       - name: Download server windows-x86_64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: server-windows-x86_64
           path: release-assets
 
       - name: Download server windows-aarch64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: server-windows-aarch64
           path: release-assets
 
       - name: Download desktop linux-x86_64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-linux-x86_64
           path: release-assets
 
       - name: Download desktop linux-aarch64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-linux-aarch64
           path: release-assets
 
       - name: Download desktop windows-x86_64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-windows-x86_64
           path: release-assets
 
       - name: Download desktop windows-aarch64
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-windows-aarch64
           path: release-assets
 
       - name: Download desktop darwin-aarch64
         if: needs.prepare.outputs.include_macos == 'true'
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-darwin-aarch64
           path: release-assets
 
       - name: Download desktop darwin-x86_64
         if: needs.prepare.outputs.include_macos == 'true'
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-darwin-x86_64
           path: release-assets
 
       - name: Download selection marker
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: vendor-plugin-selection
           path: release-assets
 
       - name: Download dedicated plugin assets
         if: needs.build-vendor-plugins.outputs.has_plugins == 'true'
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: vendor-plugins
           path: release-assets
@@ -875,93 +1403,284 @@ jobs:
             --artifacts release-assets \
             --version "${{ needs.prepare.outputs.version }}" \
             --published-at "${{ needs.prepare.outputs.published_at }}" \
-            --repository-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --repository-url "${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
             --platforms "${platforms}" \
             --output release-assets/stravia-updater.json
           cd release-assets
           LC_ALL=C sha256sum -- * > SHA256SUMS
 
       - name: Upload consolidated release assets
-        uses: actions/upload-artifact@v7
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: release-assets
           path: release-assets/*
           if-no-files-found: error
           retention-days: 7
 
+  wait-ci:
+    name: Wait for CI on this commit
+    if: needs.prepare.outputs.publish == 'true'
+    # Run after platform builds & asset collection so polling does not occupy a runner slot
+    # during builds or burn its timeout while CI jobs are queued behind release builds.
+    needs:
+      - prepare
+      - collect-assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    steps:
+      - name: Checkout CI gate script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            .github/scripts/wait_for_ci.py
+          sparse-checkout-cone-mode: false
+
+      - name: Wait for CI workflow to succeed on commit SHA
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/wait_for_ci.py \
+            --api-url "${GITHUB_API_URL}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --commit-sha "${GITHUB_SHA}" \
+            --workflow-file "ci.yml" \
+            --timeout-seconds 7200
+
+  generate-release-notes:
+    name: Generate & validate bilingual release notes
+    if: needs.prepare.outputs.publish == 'true'
+    needs:
+      - prepare
+      - build-vendor-plugins
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout complete history
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Use annotated tag release notes
+        if: needs.prepare.outputs.notes_source == 'tag'
+        shell: bash
+        env:
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_notes.py extract-tag-notes \
+            --tag "${TAG_NAME}" \
+            --output "${RUNNER_TEMP}/release-notes.md"
+          python3 .github/scripts/release_notes.py validate \
+            --file "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Generate bilingual release notes via read-only pi
+        if: needs.prepare.outputs.notes_source == 'pi'
+        shell: bash
+        env:
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          RELEASE_NOTES_PROVIDER: ${{ vars.RELEASE_NOTES_PROVIDER || 'stravia' }}
+          RELEASE_NOTES_API_BASE_URL: ${{ vars.RELEASE_NOTES_API_BASE_URL || 'https://stravia.nas.939.me/v1' }}
+          RELEASE_NOTES_API_TYPE: ${{ vars.RELEASE_NOTES_API_TYPE || 'openai-responses' }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'updatelog' }}
+          RELEASE_NOTES_THINKING: ${{ vars.RELEASE_NOTES_THINKING || 'medium' }}
+          NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmmirror.com' }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BASE_TAG: ${{ needs.prepare.outputs.base_tag }}
+          SELECTED_PLUGINS: ${{ needs.build-vendor-plugins.outputs.selected }}
+          REPOSITORY_URL: ${{ env.GITHUB_RELEASE_SERVER_URL }}/${{ env.GITHUB_RELEASE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          pi_bin="pi"
+          if ! command -v "${pi_bin}" >/dev/null 2>&1; then
+            echo "::warning::pi is missing in cached stravia-ci:x64 image; installing @earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION} into RUNNER_TEMP"
+            pi_prefix="${RUNNER_TEMP}/pi-cli"
+            mkdir -p "${pi_prefix}"
+            npm --prefix "${pi_prefix}" install --no-save --registry="${NPM_REGISTRY}" --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}"
+            pi_bin="${pi_prefix}/node_modules/.bin/pi"
+          fi
+          "${pi_bin}" --version
+          python3 .github/scripts/release_notes.py prepare-context \
+            --tag "${TAG_NAME}" \
+            --version "${VERSION}" \
+            --base-tag "${BASE_TAG}" \
+            --selected-plugins "${SELECTED_PLUGINS}" \
+            --output "${RUNNER_TEMP}/release-context.md"
+          python3 .github/scripts/release_notes.py generate \
+            --context "${RUNNER_TEMP}/release-context.md" \
+            --prompt .github/prompts/release-notes.md \
+            --tag "${TAG_NAME}" \
+            --version "${VERSION}" \
+            --base-tag "${BASE_TAG}" \
+            --repository-url "${REPOSITORY_URL}" \
+            --pi-bin "${pi_bin}" \
+            --output "${RUNNER_TEMP}/release-notes.md"
+          python3 .github/scripts/release_notes.py validate \
+            --file "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Upload release notes artifact
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          retention-days: 1
+
   prepare-draft:
     name: Prepare draft release
     if: needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
+      - wait-ci
       - collect-assets
-    runs-on: ubuntu-24.04
+      - generate-release-notes
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout release metadata
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Download release assets
-        uses: actions/download-artifact@v8
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: release-assets
           path: release-assets
 
-      - name: Compose release notes & sync draft release
+      - name: Download bilingual release notes
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Sync release tag to GitHub mirror
         shell: bash
         env:
-          GITHUB_API_URL: ${{ github.api_url }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release_api.py compose-notes \
-            --changelog CHANGELOG.md \
-            --version "${VERSION}" \
-            --tag "${TAG_NAME}" \
-            --output "${RUNNER_TEMP}/release-notes.md"
+          [[ -n "${GITHUB_TOKEN}" ]] || { echo 'Missing RELEASE_GITHUB_TOKEN secret' >&2; exit 1; }
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.extraheader=${auth_header}" push \
+            "${GITHUB_RELEASE_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
+
+      - name: Sync draft release with bilingual notes
+        shell: bash
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES_SOURCE: ${{ needs.prepare.outputs.notes_source }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "${NOTES_SOURCE}" != "draft" ]]; then
+            python3 .github/scripts/release_notes.py validate --file release-notes/release-notes.md
+            extra_args+=(--notes-file release-notes/release-notes.md)
+          fi
           python3 .github/scripts/release_api.py upsert-draft \
+            --platform github \
             --tag "${TAG_NAME}" \
             --title "Stravia ${TAG_NAME}" \
-            --notes-file "${RUNNER_TEMP}/release-notes.md" \
             --prerelease "${IS_PRERELEASE}" \
-            --assets-dir release-assets
+            --assets-dir release-assets \
+            "${extra_args[@]}"
 
   publish-image:
     name: Publish multi-arch container image
     if: needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
+      - build-linux-x64
       - prepare-draft
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download prebuilt Linux x86_64 server archive
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: server-linux-x86_64-gnu
+          path: prebuilt-server/amd64
+
+      - name: Download prebuilt Linux aarch64 server archive
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: server-linux-aarch64-gnu
+          path: prebuilt-server/arm64
+
+      - name: Stage multi-arch server binaries for Docker build context
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p docker-context/linux/amd64 docker-context/linux/arm64
+          tar -xzf "prebuilt-server/amd64/stravia-server-v${VERSION}-linux-x86_64-gnu.tar.gz" \
+            -O "stravia-server-v${VERSION}-linux-x86_64-gnu/stravia-server" \
+            > docker-context/linux/amd64/stravia-server
+          tar -xzf "prebuilt-server/arm64/stravia-server-v${VERSION}-linux-aarch64-gnu.tar.gz" \
+            -O "stravia-server-v${VERSION}-linux-aarch64-gnu/stravia-server" \
+            > docker-context/linux/arm64/stravia-server
+          chmod 0755 docker-context/linux/amd64/stravia-server docker-context/linux/arm64/stravia-server
+          amd64_info="$(file docker-context/linux/amd64/stravia-server)"
+          arm64_info="$(file docker-context/linux/arm64/stravia-server)"
+          echo "amd64 binary: ${amd64_info}"
+          echo "arm64 binary: ${arm64_info}"
+          [[ "${amd64_info}" == *"x86-64"* ]] || { echo "ERROR: expected x86-64 binary: ${amd64_info}" >&2; exit 1; }
+          [[ "${arm64_info}" == *"ARM aarch64"* ]] || { echo "ERROR: expected ARM aarch64 binary: ${arm64_info}" >&2; exit 1; }
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Check host arm64 BuildKit support
+        id: buildx-check
+        shell: bash
+        run: |
+          if docker buildx inspect --bootstrap | grep -q 'linux/arm64'; then
+            echo "has_arm64=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_arm64=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        if: steps.buildx-check.outputs.has_arm64 != 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
           platforms: arm64
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
       - name: Login to Container Registry
+        shell: bash
         env:
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_PASS: ${{ secrets.CONTAINER_REGISTRY_TOKEN || github.token }}
-        run: echo "${REGISTRY_PASS}" | docker login "${CONTAINER_REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
+          REGISTRY_USER: ${{ vars.CONTAINER_REGISTRY_USER || github.actor }}
+          REGISTRY_PASS: ${{ secrets.CONTAINER_REGISTRY_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "${REGISTRY_PASS}" ]] || { echo 'Missing CONTAINER_REGISTRY_TOKEN (or RELEASE_GITHUB_TOKEN) secret' >&2; exit 1; }
+          printf '%s\n' "${REGISTRY_PASS}" | docker login "${CONTAINER_REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
 
-      - name: Build and push multi-architecture image from Linux x64
+      - name: Build and push multi-architecture image from prebuilt Linux binaries
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -980,16 +1699,207 @@ jobs:
             )
           fi
           docker buildx build \
+            --file .github/docker/release.Dockerfile \
             --platform linux/amd64,linux/arm64 \
             --push \
             --provenance=false \
             --sbom=false \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.source=${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${VERSION}" \
             --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
             "${tags[@]}" \
-            .
+            docker-context
+
+  # Build the x86_64-linux NixOS server package in parallel with other platform builds
+  # and push only its final runtime closure to Cachix (never build-time intermediate artifacts).
+  publish-nix-cache:
+    name: NixOS prebuild & Cachix push (x86_64-linux)
+    needs:
+      - prepare
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:nix
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Restore Nix bun2nix local cache
+        id: nix-bun2nix-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}
+
+      - name: Restore Nix patch-crate local cache
+        id: nix-patch-crate-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/patch-crate
+          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+
+      - name: Restore Nix bun-deps local cache
+        id: nix-bun-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun-deps
+          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+          restore-keys: |
+            nix-bun-deps-v1-
+
+      - name: Restore Nix cargo-vendor local cache
+        id: nix-cargo-vendor-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/cargo-vendor
+          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+          restore-keys: |
+            nix-cargo-vendor-v1-
+
+      - name: Restore Nix rust-deps local cache
+        id: nix-rust-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/rust-deps
+          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
+
+      - name: Build Nix x86_64-linux stravia-server
+        id: build
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NIX_CACHE_ROOT: ${{ runner.temp }}/nix-cache
+        run: |
+          set -euo pipefail
+          extra_subs="$(bash .github/scripts/nix_local_cache.sh substituters \
+            "${NIX_CACHE_ROOT}/bun2nix" \
+            "${NIX_CACHE_ROOT}/patch-crate" \
+            "${NIX_CACHE_ROOT}/bun-deps" \
+            "${NIX_CACHE_ROOT}/cargo-vendor" \
+            "${NIX_CACHE_ROOT}/rust-deps")"
+          nix_args=(--no-link --print-out-paths)
+          if [[ -n "${extra_subs}" ]]; then
+            nix_args+=(--extra-substituters "${extra_subs}")
+          fi
+
+          out_path="$(nix build "${nix_args[@]}" .#packages.x86_64-linux.stravia-server)"
+          line_count="$(printf '%s\n' "${out_path}" | wc -l)"
+          if [[ -z "${out_path}" || "${line_count}" -ne 1 ]]; then
+            echo "Expected exactly one Nix output path, got: ${out_path}" >&2
+            exit 1
+          fi
+          actual_version="$("${out_path}/bin/stravia-server" --version)"
+          if [[ "${actual_version}" != "stravia-server ${VERSION}" ]]; then
+            echo "Nix binary version mismatch: expected 'stravia-server ${VERSION}', got '${actual_version}'" >&2
+            exit 1
+          fi
+          nix path-info -Sh "${out_path}"
+          echo "out_path=${out_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Push x86_64-linux runtime closure to Cachix
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_CACHE_NAME: ${{ env.CACHIX_CACHE_NAME }}
+          OUT_PATH: ${{ steps.build.outputs.out_path }}
+        run: |
+          set -euo pipefail
+          [[ -n "${CACHIX_AUTH_TOKEN}" ]] || {
+            echo 'Missing CACHIX_AUTH_TOKEN secret for Cachix push' >&2
+            exit 1
+          }
+          [[ -n "${CACHIX_CACHE_NAME}" ]] || {
+            echo 'Missing CACHIX_CACHE_NAME for Cachix push' >&2
+            exit 1
+          }
+          for attempt in 1 2 3; do
+            if cachix push "${CACHIX_CACHE_NAME}" "${OUT_PATH}"; then
+              exit 0
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "Cachix push failed after ${attempt} attempts for ${OUT_PATH}" >&2
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
+
+      - name: Export updated local Nix build caches
+        id: export-nix-caches
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          NIX_CACHE_ROOT: ${{ runner.temp }}/nix-cache
+          HIT_BUN2NIX: ${{ steps.nix-bun2nix-cache.outputs.cache-hit }}
+          HIT_PATCH_CRATE: ${{ steps.nix-patch-crate-cache.outputs.cache-hit }}
+          HIT_BUN_DEPS: ${{ steps.nix-bun-deps-cache.outputs.cache-hit }}
+          HIT_CARGO_VENDOR: ${{ steps.nix-cargo-vendor-cache.outputs.cache-hit }}
+          HIT_RUST_DEPS: ${{ steps.nix-rust-deps-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          export_layer() {
+            local hit="$1"
+            local output_key="$2"
+            local dir="$3"
+            local attr="$4"
+            if [[ "${hit}" == "true" ]]; then
+              return 0
+            fi
+            local store_path
+            store_path="$(nix eval --raw ".#packages.x86_64-linux.stravia-server.${attr}.outPath")"
+            OUTPUT_KEY="${output_key}" bash .github/scripts/nix_local_cache.sh export "${dir}" "${store_path}"
+          }
+
+          export_layer "${HIT_BUN2NIX}" save_bun2nix "${NIX_CACHE_ROOT}/bun2nix" bun2nix
+          export_layer "${HIT_PATCH_CRATE}" save_patch_crate "${NIX_CACHE_ROOT}/patch-crate" patchCrate
+          export_layer "${HIT_BUN_DEPS}" save_bun_deps "${NIX_CACHE_ROOT}/bun-deps" bunDeps
+          export_layer "${HIT_CARGO_VENDOR}" save_cargo_vendor "${NIX_CACHE_ROOT}/cargo-vendor" cargoDeps
+          export_layer "${HIT_RUST_DEPS}" save_rust_deps "${NIX_CACHE_ROOT}/rust-deps" cargoArtifacts
+
+      - name: Save Nix bun2nix local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun2nix == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}
+
+      - name: Save Nix patch-crate local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_patch_crate == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/patch-crate
+          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+
+      - name: Save Nix bun-deps local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun_deps == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun-deps
+          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+
+      - name: Save Nix cargo-vendor local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_cargo_vendor == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/cargo-vendor
+          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+
+      - name: Save Nix rust-deps local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_rust_deps == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/rust-deps
+          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
 
   publish-release:
     name: Publish release
@@ -997,21 +1907,84 @@ jobs:
     needs:
       - prepare
       - publish-image
-    runs-on: ubuntu-24.04
+      - publish-nix-cache
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout release helper
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Publish completed draft
         env:
-          GITHUB_API_URL: ${{ github.api_url }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           python3 .github/scripts/release_api.py publish \
+            --platform github \
             --tag "${TAG_NAME}" \
             --prerelease "${IS_PRERELEASE}"
+
+      - name: Notify updater service to refresh release cache
+        # Release and container image are already public; treat a transient updater
+        # network error as a visible warning rather than failing publication.
+        continue-on-error: true
+        shell: bash
+        env:
+          UPDATER_URL: ${{ vars.STRAVIA_UPDATER_URL || 'https://updater.stravia.cn' }}
+          UPDATER_WEBHOOK_SECRET: ${{ secrets.UPDATER_WEBHOOK_SECRET }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${UPDATER_WEBHOOK_SECRET}" ]]; then
+            echo "::notice::UPDATER_WEBHOOK_SECRET is not configured; skipping updater webhook refresh"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = os.environ["UPDATER_URL"].strip().rstrip("/")
+          secret = os.environ["UPDATER_WEBHOOK_SECRET"].strip()
+          tag = os.environ["TAG_NAME"].strip()
+          endpoint = f"{base}/api/v1/webhooks/refresh?wait=true"
+          payload = json.dumps({"scope": "all", "tag": tag}).encode("utf-8")
+
+          last_error = None
+          for attempt in range(1, 4):
+              req = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {secret}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "StraviaPlatform-Release-CI",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8", errors="replace")
+                      print(f"Updater refresh succeeded (HTTP {resp.status}): {body}")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  last_error = f"HTTP {exc.code}: {err_body}"
+                  if 400 <= exc.code < 500 and exc.code != 429:
+                      break
+              except Exception as exc:
+                  last_error = str(exc)
+              if attempt < 3:
+                  time.sleep(attempt * 2)
+
+          print(f"::warning::Updater webhook refresh failed ({endpoint}): {last_error}", file=sys.stderr)
+          sys.exit(1)
+          PY

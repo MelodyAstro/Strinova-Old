@@ -398,7 +398,7 @@ impl ProviderStore for MemoryStorage {
             adapter_credentials: input.adapter_credentials,
             vendor_options: input.vendor_options,
             auth_mode: input.auth_mode,
-            use_proxy: input.use_proxy,
+            proxy_mode: input.proxy_mode,
             cost_basis: CostBasis::Usage,
             last_test_success: None,
             last_test_at: None,
@@ -458,8 +458,8 @@ impl ProviderStore for MemoryStorage {
         if let Some(value) = input.auth_mode {
             provider.auth_mode = value;
         }
-        if let Some(value) = input.use_proxy {
-            provider.use_proxy = value;
+        if let Some(value) = input.proxy_mode {
+            provider.proxy_mode = value;
         }
         if let Some(value) = input.is_enabled {
             provider.is_enabled = value;
@@ -793,11 +793,15 @@ impl RouteStore for MemoryStorage {
             "a new Route requires Targets"
         );
         let mut routes = self.models.write().await;
+        let is_update = input.id.is_some();
         let storage_id = input
             .id
             .as_ref()
             .map(|id| id.as_str().to_owned())
             .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+        if is_update && !routes.iter().any(|route| route.id == storage_id) {
+            anyhow::bail!("Route not found for update");
+        }
         let billing = input.billing.clone().unwrap_or_else(|| {
             routes
                 .iter()
@@ -867,6 +871,7 @@ impl RouteStore for MemoryStorage {
                     target_cooldown_ms: target
                         .target_cooldown_ms
                         .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                    config_mode: target.config_mode.unwrap_or_default(),
                     created_at: previous
                         .map(|current| current.created_at.clone())
                         .unwrap_or_else(now_rfc3339),
@@ -1055,6 +1060,7 @@ impl ProviderModelStore for MemoryStorage {
             entry.total += 1;
             if item.effective_available() {
                 entry.available += 1;
+                entry.record_available_purposes(&item.metadata);
             }
         }
         Ok(counts)
@@ -1904,7 +1910,7 @@ mod tests {
             adapter_credentials: "{}".into(),
             vendor_options: "{}".into(),
             auth_mode: "apikey".into(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
             cost_basis: CostBasis::Usage,
             last_test_success: None,
             last_test_at: None,
@@ -1926,6 +1932,7 @@ mod tests {
             first_token_timeout_ms: None,
             target_retry_budget: None,
             target_cooldown_ms: None,
+            config_mode: None,
             thinking_level_map: Vec::new(),
         }
     }

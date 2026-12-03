@@ -27,6 +27,7 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
                 mcp_access_enabled: false,
                 transparent_injection_enabled: enabled,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: vec![],
                 spend_limit: None,
             })
@@ -132,16 +133,11 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
         openai_response("The requested search capability is unavailable in this run."),
     ])
     .await;
-    let (search_url, search_calls) =
-        serve_openai_sequence(vec![openai_response("unexpected research")]).await;
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
         ..Default::default()
     })
-    .web_provider_factory(std::sync::Arc::new(
-        crate::test_support::StubWebProviderFactory::new("test-web", true, true),
-    ))
     .build()
     .await
     .expect("Gateway");
@@ -164,6 +160,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -171,7 +168,6 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
         })
         .await
         .expect("parent Model");
-    let search_model = configure_route_with_id(&gateway, "read-scope-search", &[search_url]).await;
     admin
         .update_media_understanding_config(
             stravia_media::MediaKind::Image,
@@ -183,37 +179,19 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
         )
         .await
         .expect("enable Media Understanding");
-    let source = admin
-        .create_web_provider(crate::db::models::CreateWebProvider {
-            name: "Unused search source".into(),
-            kind: "test-web".into(),
-            api_key: Some("unused-test-key".into()),
-            use_proxy: false,
-            config: None,
-        })
-        .await
-        .expect("configure search source");
-    admin
-        .update_web_access_settings(crate::db::models::WebAccessSettings {
-            search_provider_ids: vec![source.id.clone()],
-            fetch_provider_ids: vec![source.id],
-        })
-        .await
-        .expect("configure search sources");
-    let search_config = admin
-        .get_web_search_config()
-        .await
-        .expect("search configuration");
-    admin
-        .update_web_search_config(stravia_web_search::WebSearchConfig {
-            enabled: true,
-            backend: Some(stravia_web_search::WebSearchBackendDraft::Local {
-                model_id: Some(search_model),
-            }),
-            ..search_config.config
-        })
-        .await
-        .expect("enable Networking globally");
+    stravia_web_search::SettingsWebSearchConfigStore::new(std::sync::Arc::new(
+        crate::web_search::host::SearchSettings(gateway.storage.clone()),
+    ))
+    .save(&stravia_web_search::WebSearchConfig {
+        revision: 1,
+        enabled: true,
+        backend: Some(stravia_web_search::WebSearchBackendDraft::External {
+            route_id: Some("read-scope-search".into()),
+        }),
+        updated_at: "2026-08-17T00:00:00Z".into(),
+    })
+    .await
+    .expect("enable Networking globally");
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
             key: None,
@@ -225,6 +203,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::MediaUnderstanding,
             ]),
+            allow_all_models: None,
             model_ids: vec![parent.id.into()],
             spend_limit: None,
         })
@@ -243,18 +222,22 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
         .expect("response body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(parent_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        search_calls.load(Ordering::SeqCst),
-        0,
-        "guessed networking must not start research despite global availability"
-    );
     let requests = requests.lock();
     let followup: serde_json::Value =
         serde_json::from_str(requests[1].split_once("\r\n\r\n").expect("HTTP body").1)
             .expect("provider request JSON");
-    assert!(followup["messages"].as_array().expect("messages").iter()
-        .any(|message| message["role"] == "tool" && message["tool_call_id"] == "guessed-search"),
-        "guessed platform call must return a tool result without executing research or being delegated to the client");
+    assert!(
+        followup["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["role"] == "tool"
+                && message["tool_call_id"] == "guessed-search"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Networking was not exposed for this run"))),
+        "guessed platform call must return a tool result without executing research or being delegated to the client"
+    );
 }
 
 #[tokio::test]
@@ -287,7 +270,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 value: "parent-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("parent Provider");
@@ -320,6 +303,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -342,7 +326,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 value: "media-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Media Provider");
@@ -375,6 +359,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -404,6 +389,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::MediaUnderstanding,
             ]),
+            allow_all_models: None,
             model_ids: vec![parent_model.id.into()],
             spend_limit: None,
         })
@@ -677,6 +663,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
                 CreateTarget {
@@ -687,6 +674,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
             ],
@@ -710,6 +698,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -748,6 +737,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -779,6 +769,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::MediaUnderstanding,
             ]),
+            allow_all_models: None,
             model_ids: vec![mixed_model.id.into(), unsupported_model.id.into()],
             spend_limit: None,
         })
@@ -974,6 +965,7 @@ async fn historical_route_with_image_input_requires_reconfiguration_before_media
                         first_token_timeout_ms: Some(target.first_token_timeout_ms),
                         target_retry_budget: Some(target.target_retry_budget),
                         target_cooldown_ms: Some(target.target_cooldown_ms),
+                        config_mode: None,
                         thinking_level_map: target.thinking_level_map.clone(),
                     })
                     .collect(),

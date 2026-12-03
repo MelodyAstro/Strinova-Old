@@ -16,6 +16,7 @@ pub(crate) mod generation_chain;
 pub mod history_marker;
 mod history_recall;
 pub(crate) mod history_retention;
+pub(crate) mod history_tail;
 pub mod hook;
 mod interaction_observation;
 pub mod logging;
@@ -46,8 +47,8 @@ pub mod storage;
 pub(crate) mod storage_codec;
 #[cfg(feature = "test-support")]
 mod storage_test_faults;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod thinking;
 pub(crate) mod tool_execution;
 pub mod turn_chain;

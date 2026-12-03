@@ -255,7 +255,7 @@ pub(super) struct GenerationChainRun {
     previous_response_id: Option<String>,
     compaction_source_generation_id: Option<String>,
     vendor_publications: Vec<crate::plugin::VendorPublicationFence>,
-    initial_history_boundary: Option<HistoryBoundaryInput>,
+    initial_lineage: Option<crate::generation_chain::TurnLineage>,
 }
 
 struct DispatchContext<'a> {
@@ -272,33 +272,6 @@ struct DispatchContext<'a> {
     ledger: &'a RunLedger,
 }
 
-#[derive(Clone)]
-struct HistoryBoundaryInput {
-    source: Arc<AiRequest>,
-    gaps: Vec<usize>,
-    candidate: crate::generation_chain::HistoryBoundaryCandidate,
-}
-
-impl HistoryBoundaryInput {
-    fn after_hook(
-        self,
-        request: &Arc<AiRequest>,
-        outcome: &crate::hook::RequestHookOutcome,
-    ) -> Option<Self> {
-        if outcome.preserves_history() {
-            return Some(self);
-        }
-        let gap = *self
-            .gaps
-            .get(usize::try_from(self.candidate.source_item_gap).ok()?)?;
-        Some(Self {
-            candidate: outcome.project_boundary(&self.candidate, request, gap)?,
-            source: Arc::clone(request),
-            gaps: (0..=request.items.len()).collect(),
-        })
-    }
-}
-
 struct SharedModelTurnInput<'a> {
     executor: Arc<dyn ModelTurnExecutor>,
     gateway: &'a Gateway,
@@ -311,7 +284,7 @@ struct SharedModelTurnInput<'a> {
     headers: &'a HeaderMap,
     projection: &'a mut Option<ClientProjectionSession>,
     ledger: &'a RunLedger,
-    history_boundary: Option<HistoryBoundaryInput>,
+    lineage: crate::generation_chain::TurnLineage,
 }
 
 fn stabilize_media_generation_chain(
@@ -482,6 +455,44 @@ pub(super) async fn orchestrate(
     let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
     let spend_limit_nanos =
         execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
+    let compact = compaction::standalone_compaction_requested(&request);
+    let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+        && request.parameters.generate == Some(false);
+    if warmup && compact {
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "protocol",
+            "invalid_request",
+            coded_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Warmup cannot request standalone compaction",
+            ),
+        );
+    }
+    // Spend admission runs before attachment ingestion & RPM so a rejected root
+    // request never downloads external attachments or consumes an RPM window.
+    if let Err(error) = gw
+        .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+        .await
+    {
+        let response = inference_access_error_response(error);
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "admission",
+            "spend_limit",
+            response,
+        );
+    }
+    if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
+        let response = inference_access_error_response(error);
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "admission",
+            "rpm_limit",
+            response,
+        );
+    }
     if let Err(error) =
         crate::media::ingest::normalize_request(&gw, &principal, &mut request, &ctx.cancellation)
             .await
@@ -499,21 +510,6 @@ pub(super) async fn orchestrate(
         api_key_id: Some(principal.api_key_id().to_owned()),
         label: Some(api_key_name.clone()),
     });
-    let compact = compaction::standalone_compaction_requested(&request);
-    let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-        && request.parameters.generate == Some(false);
-    if warmup && compact {
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "protocol",
-            "invalid_request",
-            coded_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Warmup cannot request standalone compaction",
-            ),
-        );
-    }
     let compact_history_epoch = if compact {
         match gw.storage.prompt_admissions().history_epoch().await {
             Ok(epoch) => Some(epoch),
@@ -763,29 +759,6 @@ pub(super) async fn orchestrate(
     }
     ctx.deadline
         .reset(std::time::Instant::now() + execution_window);
-    // Spend admission runs before RPM so a rejected root request never
-    // consumes an RPM window. Only the root request is checked.
-    if let Err(error) = gw
-        .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
-        .await
-    {
-        let response = inference_access_error_response(error);
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "admission",
-            "spend_limit",
-            response,
-        );
-    }
-    if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
-        let response = inference_access_error_response(error);
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "admission",
-            "rpm_limit",
-            response,
-        );
-    }
     if let Some(write) = generation_chain_write.as_mut()
         && let Err(error) = write.admit_user_prompt().await
     {
@@ -937,92 +910,41 @@ pub(super) async fn orchestrate(
     );
     ctx.extensions.insert(ledger.clone());
     if compact {
-        let atomic_principal = principal.continuation_key();
-        let atomic_admission_id = uuid::Uuid::new_v4();
-        let atomic_created_at_ms = chrono::Utc::now().timestamp_millis();
-        let admissions = gw.storage.prompt_admissions();
-        let _memory_guard = match admissions.memory_history_lock() {
-            Some(lock) => Some(lock.read_owned().await),
-            None => None,
-        };
         let epoch = compact_history_epoch.expect("standalone compact epoch");
-        match admissions.history_epoch().await {
-            Ok(current) if current == epoch => {}
-            Ok(_) => {
-                return coded_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "atomic_state_unavailable",
-                    "History changed during compaction admission",
-                );
-            }
-            Err(error) => {
-                return coded_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "atomic_state_unavailable",
-                    &error.to_string(),
-                );
-            }
-        }
-        let atomic_guard = match crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
-            gw.storage.vendor_plugins().clone(),
-            atomic_principal.clone(),
-            atomic_admission_id,
-            compact_atomic_parent_checkpoint_id,
+        let lineage = match crate::generation_chain::TurnLineage::for_compaction(
+            gw.storage.prompt_admissions().as_ref(),
+            gw.storage.vendor_plugins(),
+            &principal,
+            &ctx.cancellation,
             epoch,
+            compact_prepared.as_ref(),
+            compact_atomic_parent_checkpoint_id,
+            compaction_source_generation_id,
+            generation_root_id,
+            compact_parent_target,
         )
         .await
         {
-            Ok(guard) => guard,
+            Ok(lineage) => lineage,
             Err(error) => {
                 return coded_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "atomic_state_unavailable",
+                    error.code(),
                     &error.to_string(),
                 );
             }
         };
-        drop(_memory_guard);
-        ctx.cancellation.cancel_with(&atomic_guard.cancellation());
         let mut turn_input = TurnInput::new(principal.clone(), Arc::clone(&request))
             .with_execution(ctx.cancellation.clone(), ctx.deadline.clone())
             .with_observer(observer.clone())
-            .with_extra_headers(forwarded_client_headers(&headers));
+            .with_extra_headers(forwarded_client_headers(&headers))
+            .with_lineage(lineage);
         turn_input.purpose = crate::model_turn::ModelTurnPurpose::Compact;
-        turn_input.atomic_conversation =
-            Some(crate::plugin::execution::AtomicConversationContext {
-                principal: atomic_principal,
-                admission_id: atomic_admission_id,
-                atomic_lease_id: atomic_guard.lease_id(),
-            });
-        turn_input.atomic_lease = Some(atomic_guard);
         turn_input.root_request = ctx
             .extensions
             .get::<crate::rpm::RootRequest>()
             .expect("admitted root RPM context");
         turn_input.compaction_records = compaction_records.clone();
-        turn_input.compaction_source_generation_id = compaction_source_generation_id;
-        turn_input.generation_root_id = generation_root_id;
-        if let Some(metadata) = compact_prepared.as_ref().and_then(|prepared| {
-            prepared.user_prompt_metadata_for_admission(atomic_admission_id, atomic_created_at_ms)
-        }) {
-            apply_user_prompt_metadata(&mut turn_input, metadata);
-        }
-        if let Some(prepared) = compact_prepared.as_ref() {
-            if let Some(logical_turn) =
-                prepared.logical_turn_for_admission(atomic_admission_id, atomic_created_at_ms)
-            {
-                turn_input.logical_turn_id = Some(logical_turn.id);
-                turn_input.logical_turn_started_at_ms = Some(logical_turn.created_at_ms);
-            }
-            let window = prepared.source_window_for_admission(uuid::Uuid::new_v4());
-            turn_input.context_window_id = Some(window.id);
-            turn_input.context_window_index = Some(window.index);
-            let (conversation_id, conversation_created_at_ms) = prepared
-                .client_conversation_for_admission(atomic_admission_id, atomic_created_at_ms);
-            turn_input.client_conversation_id = Some(conversation_id);
-            turn_input.client_conversation_created_at_ms = Some(conversation_created_at_ms);
-        }
-        turn_input.generation_parent_target = compact_parent_target;
         let mut turn = match executor.execute(turn_input).await {
             Ok(turn) => turn,
             Err(error) => {
@@ -1054,13 +976,12 @@ pub(super) async fn orchestrate(
     let Some(&processed_input_items) = history_boundary_gaps.get(processed_source_items) else {
         return hook_failure_response("processed history cannot be projected into the request");
     };
-    let initial_history_boundary = generation_chain_write.as_ref().and_then(|write| {
-        Some(HistoryBoundaryInput {
-            source: write.request_snapshot(),
-            gaps: history_boundary_gaps,
-            candidate: write.history_boundary_candidate()?,
-        })
-    });
+    let initial_lineage = Some(crate::generation_chain::TurnLineage::for_generation(
+        &principal,
+        generation_chain_write.as_ref(),
+        compaction_source_generation_id.clone(),
+        history_boundary_gaps,
+    ));
     let mut generation = GenerationChainRun {
         principal: principal.clone(),
         write: generation_chain_write,
@@ -1068,13 +989,18 @@ pub(super) async fn orchestrate(
         previous_response_id: previous_response_id.clone(),
         compaction_source_generation_id,
         vendor_publications: Vec::new(),
-        initial_history_boundary,
+        initial_lineage,
     };
     if warmup {
         let response = warmup::complete(&gw, &request, &ctx, phase, &mut generation, &ledger).await;
         phase.finish();
         return response;
     }
+    let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
+        .authorize_transparent_injections(&principal)
+        .await
+        .ok()
+        .map(Into::into);
     let session_context = stravia_runtime_contract::hook::SessionContext {
         tools_fixed: false,
         request_id: ctx.request_id.clone(),
@@ -1084,6 +1010,7 @@ pub(super) async fn orchestrate(
         transport: stravia_runtime_contract::hook::TransportKind::Http,
         inherited_media_turns,
         principal,
+        transparent_injections,
         cancellation: ctx.cancellation.clone(),
         response_id: generation.write.as_ref().map(|write| write.id().to_owned()),
         previous_response_id,
@@ -1220,7 +1147,14 @@ async fn dispatch_round(
     if ctx.cancellation.is_cancelled() {
         return error_response(499, "request cancelled");
     }
-    let mut history_boundary = generation_chain.initial_history_boundary.take();
+    let mut lineage = generation_chain.initial_lineage.take().unwrap_or_else(|| {
+        crate::generation_chain::TurnLineage::for_generation(
+            &generation_chain.principal,
+            generation_chain.write.as_ref(),
+            generation_chain.compaction_source_generation_id.clone(),
+            Vec::new(),
+        )
+    });
     if request_hook_pending {
         let request_hook_result = inference_run
             .as_mut()
@@ -1228,9 +1162,7 @@ async fn dispatch_round(
             .on_request_with_provenance(Arc::make_mut(request))
             .await;
         let request_hook_result = request_hook_result.map(|outcome| {
-            history_boundary = history_boundary
-                .take()
-                .and_then(|boundary| boundary.after_hook(request, &outcome));
+            lineage.after_hook(request, &outcome);
             outcome.control
         });
         match request_hook_result {
@@ -1358,26 +1290,11 @@ async fn dispatch_round(
         headers: &headers,
         projection,
         ledger,
-        history_boundary,
+        lineage,
     })
     .await;
     *delivery_state = outcome.delivery;
     *outcome.response
-}
-
-fn apply_user_prompt_metadata(
-    input: &mut TurnInput,
-    metadata: crate::generation_chain::UserPromptMetadata,
-) {
-    input.user_prompt_index = Some(metadata.user_prompt_index);
-    input.user_turn_index = metadata.user_turn_index;
-    input.dialogue_prompt_index = metadata.dialogue_prompt_index;
-    input.context_window_id = metadata.context_window_id;
-    input.context_window_index = metadata.context_window_index;
-    input.user_prompt_id = Some(metadata.user_prompt_id);
-    input.user_prompt_created_at_ms = Some(metadata.user_prompt_created_at_ms);
-    input.client_conversation_id = Some(metadata.client_conversation_id);
-    input.client_conversation_created_at_ms = Some(metadata.client_conversation_created_at_ms);
 }
 
 struct AcquireTurnInput<'a> {
@@ -1387,7 +1304,7 @@ struct AcquireTurnInput<'a> {
     request_context: &'a RequestContext,
     ledger: &'a RunLedger,
     generation: &'a mut GenerationChainRun,
-    history_boundary: Option<HistoryBoundaryInput>,
+    lineage: crate::generation_chain::TurnLineage,
     exposed_tools: &'a [String],
 }
 
@@ -1399,102 +1316,33 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         request_context,
         ledger,
         generation,
-        history_boundary,
+        mut lineage,
         exposed_tools,
     } = input;
-    let make_input = |effective_request: Arc<AiRequest>| {
-        let mut input = TurnInput::new(generation.principal.clone(), effective_request)
-            .with_execution(
-                request_context.cancellation.clone(),
-                request_context.deadline.clone(),
-            )
-            .with_observer(
-                request_context
-                    .extensions
-                    .get::<crate::interaction_observation::RunObserver>()
-                    .expect("admitted Inference Run observer"),
-            )
-            .with_extra_headers(forwarded_client_headers(headers));
-        if let Some(boundary) = &history_boundary {
-            input.history_boundary_source = Some(Arc::clone(&boundary.source));
-            input.history_boundary_writer_source = generation
-                .write
-                .as_ref()
-                .map(|write| write.request_snapshot());
-            input.history_boundary_gaps = Some(boundary.gaps.clone());
-            input.history_boundary_candidate = Some(boundary.candidate.clone());
-            input.history_boundary_parent_id = generation
-                .write
-                .as_ref()
-                .and_then(|write| write.parent_id().map(str::to_owned));
-            input.history_boundary_exposed_tools = exposed_tools.to_vec();
-        }
-        input.compaction_records = ledger.compaction_records.clone();
-        input.root_request = request_context
-            .extensions
-            .get::<crate::rpm::RootRequest>()
-            .expect("admitted root RPM context");
-        input.compaction_source_generation_id = generation.compaction_source_generation_id.clone();
-        input.generation_parent_target = generation.write.as_ref().map_or(
-            crate::router::GenerationParentTarget::absent(&generation.principal),
-            |write| write.parent_target(),
-        );
-        input.generation_root_id = generation
-            .write
-            .as_ref()
-            .map(|write| write.root_id().to_owned());
-        input.atomic_conversation = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.atomic_conversation_context());
-        input.atomic_lease = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.atomic_lease());
-        if let Some(lease) = &input.atomic_lease {
-            input.cancellation.cancel_with(&lease.cancellation());
-        }
-        if let Some(metadata) = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.user_prompt_metadata())
-        {
-            apply_user_prompt_metadata(&mut input, metadata);
-        }
-        if let Some(turn) = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.logical_turn())
-        {
-            input.logical_turn_id = Some(turn.id);
-            input.logical_turn_started_at_ms = Some(turn.created_at_ms);
-        }
-        if let Some(window) = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.virtual_window())
-        {
-            input.context_window_id = Some(window.id);
-            input.context_window_index = Some(window.index);
-        }
-        if let Some((conversation_id, created_at_ms)) = generation
-            .write
-            .as_ref()
-            .and_then(|write| write.client_conversation())
-        {
-            input.client_conversation_id = Some(conversation_id.to_owned());
-            input.client_conversation_created_at_ms = Some(created_at_ms);
-        }
-        input
-    };
+    lineage.set_exposed_tools(exposed_tools.to_vec());
+    let mut turn_input = TurnInput::new(generation.principal.clone(), Arc::clone(request))
+        .with_execution(
+            request_context.cancellation.clone(),
+            request_context.deadline.clone(),
+        )
+        .with_observer(
+            request_context
+                .extensions
+                .get::<crate::interaction_observation::RunObserver>()
+                .expect("admitted Inference Run observer"),
+        )
+        .with_extra_headers(forwarded_client_headers(headers))
+        .with_lineage(lineage);
+    turn_input.compaction_records = ledger.compaction_records.clone();
+    turn_input.root_request = request_context
+        .extensions
+        .get::<crate::rpm::RootRequest>()
+        .expect("admitted root RPM context");
 
     let effective_request = Arc::clone(request);
     use tracing::Instrument as _;
     let span = tracing::info_span!(target: "stravia::perf", "proxy.model_turn.acquire", status = tracing::field::Empty);
-    let first_attempt = executor
-        .execute(make_input(Arc::clone(&effective_request)))
-        .instrument(span.clone())
-        .await;
+    let first_attempt = executor.execute(turn_input).instrument(span.clone()).await;
     span.record(
         "status",
         if first_attempt.is_ok() {
@@ -1526,7 +1374,7 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         headers,
         projection,
         ledger,
-        history_boundary,
+        lineage,
     } = input;
     let exposed_tools = inference_run
         .as_ref()
@@ -1540,7 +1388,7 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         request_context,
         ledger,
         generation: &mut generation,
-        history_boundary,
+        lineage,
         exposed_tools: &exposed_tools,
     })
     .await

@@ -36,6 +36,7 @@ const key = {
   key: 'sk-console-test-only',
   is_enabled: true,
   expires_at: null,
+  allow_all_models: false,
   model_ids: ['console-model'],
   rpm_limit: null,
   mcp_access_enabled: false,
@@ -1151,6 +1152,8 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(page.getByRole('main').getByRole('link', { name: /^History title/ })).toHaveCount(5)
   await openClearAll(page)
   await page.getByRole('alertdialog').getByRole('button', { name: 'Clear all conversations', exact: true }).click()
+  await expect(page.getByRole('alertdialog')).toHaveCount(0)
+  await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
   await page.goto('/conversations')
   await page.reload()
   await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
@@ -1175,7 +1178,7 @@ test('invalidated key makes persisted conversation read-only and offers a fresh 
   )
   await page.goto(address)
   await page.getByRole('button', { name: 'New conversation with another Key' }).click()
-  await expect(page.getByRole('button', { name: 'API Key', exact: true })).toContainText('Replacement key')
+  await expect(page.getByRole('combobox', { name: 'API Key', exact: true })).toContainText('Replacement key')
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
 })
 
@@ -1233,8 +1236,7 @@ test('missing addresses recover and Chinese mobile users can send and stop from 
   await expect(page.getByRole('heading', { name: 'Conversation not found' })).toBeVisible()
   await page.getByRole('button', { name: 'Start new conversation' }).click()
   await page.getByRole('link', { name: 'Settings', exact: true }).first().click()
-  await page.getByRole('button', { name: 'Language', exact: true }).click()
-  await page.getByRole('option', { name: '简体中文' }).click()
+  await page.locator('#interface-language').getByRole('radio', { name: '简体中文', exact: true }).click()
   await page.getByRole('link', { name: '对话', exact: true }).first().click()
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
@@ -1258,7 +1260,10 @@ test('missing addresses recover and Chinese mobile users can send and stop from 
 
 test('keyboard selection determines the identity, model and reasoning used for a turn', async ({ page }) => {
   const catalog = await prepareChat(page)
-  catalog.keys = [key, { ...key, id: 'key-second', name: 'Second key', key: 'sk-second-only', model_ids: [] }]
+  catalog.keys = [
+    key,
+    { ...key, id: 'key-second', name: 'Second key', key: 'sk-second-only', allow_all_models: true, model_ids: [] },
+  ]
   catalog.models = [
     model,
     { ...model, id: 'second-model', model_id: 'second-model', display_name: 'Second model' },
@@ -1266,7 +1271,7 @@ test('keyboard selection determines the identity, model and reasoning used for a
     { ...model, id: 'search-model', model_id: 'search-model', display_name: 'Search model', purpose: 'web_search' },
   ]
   await page.goto('/')
-  const keySelector = page.getByRole('button', { name: 'API Key', exact: true })
+  const keySelector = page.getByRole('combobox', { name: 'API Key', exact: true })
   await expect(keySelector).toContainText('Choose an API Key')
   await keySelector.focus()
   await page.keyboard.press('Enter')
@@ -1310,7 +1315,9 @@ test('keyboard selection determines the identity, model and reasoning used for a
 test('request timer runs before output and freezes per turn; Enter sends and Control+Enter inserts a newline', async ({
   page,
 }) => {
-  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+  // install() starts a running clock; pause before navigation so real wall-clock time cannot cross a 1s boundary.
+  await page.clock.install({ time: new Date('2025-12-31T23:59:59Z') })
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
   await prepareChat(page)
   await page.goto('/')
   const input = page.getByRole('textbox', { name: 'Message', exact: true })

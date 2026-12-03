@@ -28,7 +28,7 @@ async fn claude_provider(gateway: &Gateway) -> anyhow::Result<crate::db::models:
                 protocol: Some("anthropic-messages".into()),
                 options: Default::default(),
                 credentials: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
@@ -84,7 +84,7 @@ async fn claude_provider(gateway: &Gateway) -> anyhow::Result<crate::db::models:
                 },
                 credential: ProviderCredentialInput::None,
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             },
         )
         .await
@@ -185,8 +185,7 @@ async fn capture_server() -> anyhow::Result<(
 async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::Result<()> {
     let (server, capture) = capture_server().await?;
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
     let provider = claude_provider(&gateway).await?;
@@ -211,6 +210,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -227,6 +227,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

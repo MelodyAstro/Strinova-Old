@@ -143,6 +143,11 @@ impl VendorPlugins {
     ) -> anyhow::Result<Arc<Self>> {
         // 内置组件跨实例共享；内存存储共享无缓存运行时，持久存储的本地插件
         // 则各自使用 data_dir 下的文件映射编译缓存，不写入其他实例的目录。
+        // 测试上下文启用共享编译/准入缓存时，跨进程复用同一内容寻址镜像目录。
+        #[cfg(any(test, feature = "test-support"))]
+        let compile_cache = crate::test_support::shared_compile_cache()
+            .or_else(|| compile_cache.filter(|_| store.is_persistent()));
+        #[cfg(not(any(test, feature = "test-support")))]
         let compile_cache = compile_cache.filter(|_| store.is_persistent());
         let (bundled, runtime) = match BundledPlugins::load(compile_cache.as_ref()).await {
             Ok(loaded) => loaded,
@@ -1071,13 +1076,9 @@ impl VendorPlugins {
             .plugins
             .get(vendor_id)
             .ok_or_else(|| anyhow::anyhow!("no bundled version exists for this vendor"))?;
-        self.preview(
-            gw,
-            Bytes::from_static(bundle.component),
-            PluginSource::Builtin,
-            Some(vendor_id),
-        )
-        .await
+        let component = bundle.component_bytes().await?;
+        self.preview(gw, component, PluginSource::Builtin, Some(vendor_id))
+            .await
     }
 
     pub(crate) async fn reconcile_bundled(&self, gw: &Gateway) -> anyhow::Result<()> {
@@ -1627,20 +1628,13 @@ async fn binding_impacts(
         .await?
     {
         let config: stravia_web_search::WebSearchConfig = serde_json::from_str(&raw)?;
-        match config.backend {
-            Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) => {
-                bound_capabilities
-                    .entry(id)
-                    .or_default()
-                    .insert(Capability::Search);
-            }
-            Some(stravia_web_search::WebSearchBackendDraft::Local { model_id: Some(id) }) => {
-                bound_capabilities
-                    .entry(id)
-                    .or_default()
-                    .insert(Capability::Infer);
-            }
-            _ => {}
+        if let Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) =
+            config.backend
+        {
+            bound_capabilities
+                .entry(id)
+                .or_default()
+                .insert(Capability::Search);
         }
     }
     if let Some(id) = crate::media_generation::config::load(gw)

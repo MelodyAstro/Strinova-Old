@@ -185,7 +185,7 @@ function selectThinkingLevel(value?: string): void {
       onedit={openEditor} />
   {/if}
   {#if toggleError || config.state === 'unavailable'}
-    <div class="mt-3 flex flex-col gap-3">
+    <div class="flex flex-col gap-3 px-4 pb-3">
       {#if toggleError}
         <Alert.Root variant="destructive"><Alert.Description>{toggleError}</Alert.Description></Alert.Root>
       {/if}
@@ -231,12 +231,13 @@ function selectThinkingLevel(value?: string): void {
         <Select.Trigger id="media-thinking-level-{kind}" class="w-full">
           {thinkingLevel || m.media_understanding_select_thinking_level()}
         </Select.Trigger>
-        <Select.Content
-          ><Select.Group>
+        <Select.Content>
+          <Select.Group>
             {#each selectedModel?.supported_thinking_levels ?? [] as level (level)}
               <Select.Item value={level} label={level}>{level}</Select.Item>
             {/each}
-          </Select.Group></Select.Content>
+          </Select.Group>
+        </Select.Content>
       </Select.Root>
     </Field.Field>
   </Field.Group>

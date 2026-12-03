@@ -34,10 +34,10 @@ impl AgentTool for EchoTool {
         _context: AgentToolContext,
         input: Value,
     ) -> Result<crate::agent::AgentToolOutput, super::super::AgentToolError> {
-        Ok(crate::agent::AgentToolOutput {
-            content: input,
-            content_kind: stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json,
-        })
+        Ok(crate::agent::AgentToolOutput::ok(
+            input,
+            stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json,
+        ))
     }
 }
 
@@ -61,18 +61,13 @@ impl stravia_runtime_contract::hook::PlatformTool for BlockOutputTool {
         &self,
         _arguments: Value,
         _context: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<Value, stravia_runtime_contract::hook::PlatformToolError> {
-        Err(stravia_runtime_contract::hook::PlatformToolError::new(
-            "use typed output",
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::blocks(
+            self.0.clone(),
         ))
-    }
-
-    async fn execute_blocks(
-        &self,
-        _arguments: Value,
-        _context: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<Vec<ContentBlock>, stravia_runtime_contract::hook::PlatformToolError> {
-        Ok(self.0.clone())
     }
 }
 
@@ -455,7 +450,7 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
             &self,
             arguments: Value,
             _context: ToolExecutionContext,
-        ) -> Result<Value, PlatformToolError> {
+        ) -> Result<stravia_runtime_contract::hook::PlatformToolOutput, PlatformToolError> {
             let request = self
                 .0
                 .post(arguments["url"].as_str().unwrap())
@@ -470,7 +465,9 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
             let body = stravia_web_access::wire::body(response, exchange)
                 .await
                 .map_err(|error| PlatformToolError::new(error.to_string()))?;
-            Ok(Value::String(String::from_utf8(body).unwrap()))
+            Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+                Value::String(String::from_utf8(body).unwrap()),
+            ))
         }
     }
 
@@ -972,7 +969,7 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
     .expect("Agent Runner");
 
     let events = runner
-        .run_ephemeral(AgentInput {
+        .run(AgentInput {
             principal: Principal::new("owner"),
             definition_id: AgentDefinitionId::new("research"),
             parent_turn_id: None,
@@ -996,50 +993,6 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
     assert!(
         requests[1].tools.as_ref().is_none_or(Vec::is_empty),
         "reserved finalization turn must not expose tools"
-    );
-}
-
-#[tokio::test]
-async fn ephemeral_run_returns_validated_output_without_committing_an_agent_turn() {
-    let mut response = AiResponse::new("response-1", "model-1");
-    response.push_output_text(r#"{"answer":"ephemeral"}"#);
-    let turns: Arc<dyn TurnChainStore> = Arc::new(crate::turn_chain::test_store().await);
-    let runner = AgentRunner::new(
-        enabled_registry().await,
-        Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
-            response,
-        ])),
-        vec![Arc::new(EchoTool)],
-        Arc::clone(&turns),
-    )
-    .expect("Agent Runner");
-
-    let events = runner
-        .run_ephemeral(AgentInput {
-            principal: Principal::new("owner"),
-            definition_id: AgentDefinitionId::new("research"),
-            parent_turn_id: None,
-            prompt: "question".into(),
-            artifacts: Vec::new(),
-            cancellation: CancellationToken::new(),
-        })
-        .collect::<Vec<_>>()
-        .await;
-
-    let result = match events.last().expect("terminal") {
-        AgentEvent::Completed(result) => result,
-        other => panic!("unexpected terminal: {other:?}"),
-    };
-    assert_eq!(result.output, serde_json::json!({"answer": "ephemeral"}));
-    assert!(
-        turns
-            .materialize(
-                &Principal::new("owner"),
-                TurnNodeKind::Agent,
-                &result.turn_id,
-            )
-            .await
-            .is_err()
     );
 }
 
@@ -1475,23 +1428,33 @@ impl ModelTurnExecutor for OrdinalRecordingExecutor {
         input: TurnInput,
     ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
     {
-        self.ordinals.lock().push(input.user_prompt_index);
-        self.user_turns.lock().push(input.user_turn_index);
-        self.dialogue.lock().push(input.dialogue_prompt_index);
+        let lineage = input.lineage.as_ref();
+        self.ordinals
+            .lock()
+            .push(lineage.and_then(|l| l.user_prompt_index()));
+        self.user_turns
+            .lock()
+            .push(lineage.and_then(|l| l.user_turn_index()));
+        self.dialogue
+            .lock()
+            .push(lineage.and_then(|l| l.dialogue_prompt_index()));
+        let window = lineage.and_then(|l| l.virtual_window());
         self.windows
             .lock()
-            .push((input.context_window_id, input.context_window_index));
+            .push((window.map(|w| w.id), window.map(|w| w.index)));
         self.candidates
             .lock()
-            .push(input.history_boundary_candidate.clone());
+            .push(lineage.and_then(|l| l.history_boundary_candidate().cloned()));
+        let turn = lineage.and_then(|l| l.logical_turn());
         self.logical_turns
             .lock()
-            .push((input.logical_turn_id, input.logical_turn_started_at_ms));
+            .push((turn.map(|t| t.id), turn.map(|t| t.created_at_ms)));
+        let conversation = lineage.and_then(|l| l.client_conversation());
         self.facts.lock().push((
-            input.user_prompt_id.clone(),
-            input.user_prompt_created_at_ms,
-            input.client_conversation_id.clone(),
-            input.client_conversation_created_at_ms,
+            lineage.and_then(|l| l.user_prompt_id().map(str::to_owned)),
+            lineage.and_then(|l| l.user_prompt_created_at_ms()),
+            conversation.map(|c| c.id.clone()),
+            conversation.map(|c| c.created_at_ms),
         ));
         self.inner.execute(input).await
     }

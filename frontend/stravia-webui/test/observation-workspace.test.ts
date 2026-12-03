@@ -1400,9 +1400,29 @@ describe('failures paging', () => {
     await h.controller.loadClientErrors(false)
     expect(h.snap().clientErrors.map((f) => f.id)).toEqual(['f1', 'f2'])
     expect(h.snap().clientErrorCursor).toBeNull()
-    const queries = h.calls.filter((c) => c.method === 'clientErrors').map((c) => c.args[0] as { cursor?: string })
+    const queries = h.calls
+      .filter((c) => c.method === 'clientErrors')
+      .map((c) => c.args[0] as { cursor?: string; live_window?: boolean })
     expect(queries[0].cursor).toBeUndefined()
+    expect(queries[0].live_window).toBe(true)
     expect(queries[1].cursor).toBe('c2')
+    expect(queries[1].live_window).toBe(true)
+  })
+
+  test('error tabs send live_window=false when viewing a historical range', async () => {
+    const h = harness()
+    await h.controller.tabChanged('client-errors')
+    await h.controller.applyRange(1_000, 61_000)
+    await h.controller.tabChanged('upstream-errors')
+    const clientQueries = h.calls
+      .filter((c) => c.method === 'clientErrors')
+      .map((c) => c.args[0] as { live_window?: boolean })
+    const upstreamQueries = h.calls
+      .filter((c) => c.method === 'upstreamErrors')
+      .map((c) => c.args[0] as { live_window?: boolean })
+    expect(clientQueries[0].live_window).toBe(true)
+    expect(clientQueries.at(-1)?.live_window).toBe(false)
+    expect(upstreamQueries.at(-1)?.live_window).toBe(false)
   })
 })
 
@@ -1452,5 +1472,49 @@ describe('selected path', () => {
     expect([...h.snap().selectedPath].sort()).toEqual(['i1', 'i2', 'i3'])
     await h.controller.selectInteraction(chain[0])
     expect([...h.snap().selectedPath]).toEqual(['i1'])
+  })
+})
+
+describe('state capture and restore', () => {
+  test('restores active tab, filters, and window before start and loads the active tab directly', async () => {
+    let forestCalls = 0
+    let clientErrorCalls = 0
+    const first = harness({
+      forest: () => {
+        forestCalls += 1
+        return Promise.resolve(forestPage([]))
+      },
+      clientErrors: () => {
+        clientErrorCalls += 1
+        return Promise.resolve({ items: [], total: 0, next_cursor: null, snapshot_sequence: 1 })
+      },
+    })
+    first.controller.setProviderFilter('p1')
+    first.controller.setClientErrorTypeFilter('rejected')
+    await first.controller.choosePreset(60)
+    await first.controller.tabChanged('client-errors')
+    const captured = first.controller.captureState()
+
+    forestCalls = 0
+    clientErrorCalls = 0
+    const restored = harness({
+      forest: () => {
+        forestCalls += 1
+        return Promise.resolve(forestPage([]))
+      },
+      clientErrors: () => {
+        clientErrorCalls += 1
+        return Promise.resolve({ items: [], total: 0, next_cursor: null, snapshot_sequence: 2 })
+      },
+    })
+    restored.controller.restoreState(captured)
+    await restored.controller.start()
+
+    expect(restored.snap().activeTab).toBe('client-errors')
+    expect(restored.snap().providerFilter).toBe('p1')
+    expect(restored.snap().clientErrorTypeFilter).toBe('rejected')
+    expect(restored.snap().durationMs).toBe(60 * 60_000)
+    expect(clientErrorCalls).toBe(1)
+    expect(forestCalls).toBe(0)
   })
 })

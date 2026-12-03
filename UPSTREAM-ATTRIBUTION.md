@@ -1,8 +1,8 @@
 # Strinova upstream attribution
 
 Strinova is the product name for this extensible framework project. It is derived from
-[StraviaPlatform](https://github.com/Stravia-AI/StraviaPlatform) v0.7.6,
-commit `b9e0171453dc30f46b1febc0657fe409e08b625c`.
+[StraviaPlatform](https://github.com/Stravia-AI/StraviaPlatform) v0.7.10,
+commit `24ac7202f68be4e6bcd3b0afa698d0c1c64efed3`.
 
 The upstream project remains the source of the AGPL-3.0-only licensed platform
 code and its release history. Strinova adds the host platform-plugin framework,

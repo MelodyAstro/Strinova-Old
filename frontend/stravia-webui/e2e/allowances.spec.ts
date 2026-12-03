@@ -147,7 +147,7 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
 }
 
 async function selectFilter(page: Page, label: string, option: string): Promise<void> {
-  await page.getByRole('button', { name: label, exact: true }).click()
+  await page.getByRole('combobox', { name: label, exact: true }).click()
   await page.getByRole('option', { name: option, exact: true }).click()
 }
 
@@ -1133,12 +1133,12 @@ test('filters always name their dimension and stay reachable on narrow viewports
   await mockAllowances(page, [freshSnapshot, staleSnapshot, errorSnapshot])
   await page.goto('/allowances')
   for (const name of ['All provider types', 'All allowance states', 'All data states']) {
-    await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
+    await expect(page.getByRole('combobox', { name, exact: true })).toBeVisible()
   }
   await selectFilter(page, 'All data states', 'Stale')
-  await expect(page.getByRole('button', { name: 'Data state: Stale', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'All provider types', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'All allowance states', exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Data state: Stale', exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'All provider types', exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'All allowance states', exact: true })).toBeVisible()
 })
 
 for (const width of [390, 320]) {
@@ -1162,7 +1162,7 @@ for (const width of [390, 320]) {
     await page.goto('/allowances')
 
     for (const name of ['全部供应商类型', '全部额度状态', '全部数据状态']) {
-      const filter = page.getByRole('button', { name, exact: true })
+      const filter = page.getByRole('combobox', { name, exact: true })
       await expect(filter).toBeVisible()
       const box = (await filter.boundingBox())!
       expect(box.x).toBeGreaterThanOrEqual(0)
@@ -1314,15 +1314,15 @@ test('retains an unresolved request when the server cannot recover its history',
   await provider.getByRole('button', { name: 'Reset entitlements', exact: true }).click()
   await provider.getByRole('button', { name: 'Reset limits' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Confirm reset' }).click()
-  await expect(provider.getByRole('button', { name: 'Retry unresolved reset' })).toBeVisible()
-  await provider.getByRole('button', { name: 'Retry unresolved reset' }).click()
+  await expect(provider.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
+  await provider.getByRole('button', { name: 'Retry pending reset' }).click()
   await expect(page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' })).toBeFocused()
-  await page.getByRole('alertdialog').getByRole('button', { name: 'Retry unresolved reset' }).click()
-  await expect(page.getByText(/Check the provider's Usage before taking further action/)).toBeVisible()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Retry pending reset' }).click()
+  await expect(page.getByText(/Check the provider's usage page first/)).toBeVisible()
   expect(requests).toHaveLength(2)
   expect(requests[0].retry).toBe(false)
   expect(requests[1]).toMatchObject({ request_id: requests[0].request_id, retry: true })
-  await expect(provider.getByRole('button', { name: 'Retry unresolved reset' })).toBeVisible()
+  await expect(provider.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
 })
 
 test('shows the stale reason and blocks reset entitlements', async ({ page }) => {

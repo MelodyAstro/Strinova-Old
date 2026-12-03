@@ -21,7 +21,6 @@ use super::provider::{AttemptCostContext, AttemptObservation};
 pub(crate) struct VendorRouteExecution {
     pub(crate) output: OperationOutput,
     pub(crate) publication: VendorPublicationFence,
-    pub(crate) proxy: stravia_web_access::OutboundProxyMode,
     pub(crate) provider_id: String,
     pub(crate) upstream_model: String,
     pub(crate) target_id: String,
@@ -211,51 +210,13 @@ impl Gateway {
             VendorRequest::MediaImage(_) => (Capability::MediaImage, Operation::MediaImage),
             _ => anyhow::bail!("independent Vendor Routes support only search and image media"),
         };
-        // Independent operations have no durable Generation or Agent admission.
-        // Allocate their identity and state lineage once, outside the retry loop.
-        // A caller that already supplied lineage keeps ownership of its lease.
-        // Hold the memory backend's history gate through epoch capture and fork;
-        // SQL backends fence the fork against the captured epoch transactionally.
-        let _atomic_guard = if context.atomic_state.is_none() {
-            let admissions = self.storage.prompt_admissions();
-            let memory_guard = match admissions.memory_history_lock() {
-                Some(lock) => Some(lock.read_owned().await),
-                None => None,
-            };
-            let history_epoch = admissions.history_epoch().await?;
-            let admission_id = uuid::Uuid::new_v4();
-            let principal = principal.continuation_key();
-            anyhow::ensure!(admissions.history_epoch().await? == history_epoch, "history changed during capability admission");
-            let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
-                self.vendor_plugins.store.clone(),
-                principal.clone(),
-                admission_id,
-                None,
-                history_epoch,
-            ).await?;
-            drop(memory_guard);
-            context.cancellation.cancel_with(&guard.cancellation());
-            context.atomic_state = Some(crate::plugin::execution::AtomicConversationContext {
-                principal,
-                admission_id,
-                atomic_lease_id: guard.lease_id(),
-            });
-            Some(guard)
-        } else {
-            None
-        };
-        context.metadata.entry("logical_turn_id".into()).or_insert_with(|| {
-            serde_json::Value::String(uuid::Uuid::new_v4().to_string())
-        });
-        context.metadata.entry("logical_turn_started_at_ms".into()).or_insert_with(|| {
-            serde_json::Value::from(chrono::Utc::now().timestamp_millis())
-        });
-        context.metadata.entry("context_window_id".into()).or_insert_with(|| {
-            serde_json::Value::String(uuid::Uuid::new_v4().to_string())
-        });
-        context.metadata.entry("context_window_index".into()).or_insert_with(|| {
-            serde_json::Value::from(0)
-        });
+        let _atomic_guard = crate::generation_chain::TurnLineage::bind_capability_context(
+            self.storage.prompt_admissions().as_ref(),
+            &self.vendor_plugins.store,
+            principal,
+            &mut context,
+        )
+        .await?;
         self.validate_vendor_route_capability(route, capability).await?;
 
         let requires_image =
@@ -559,7 +520,6 @@ impl Gateway {
                         return Ok(VendorRouteExecution {
                             output: execution.output,
                             publication: execution.publication,
-                            proxy: execution.proxy,
                             provider_id: provider_id.into(),
                             upstream_model: upstream_model.into(),
                             target_id,
@@ -861,8 +821,8 @@ impl RouteFailure {
             .map(|kind| {
                 // 错误类别可能合并不同 HTTP 状态；同 Target 重试范围不能因此扩大，
                 // 但仍然是上游失败，按非瞬时失败直接换 Target。
-                let transient_status = upstream_status
-                    .is_none_or(|status| matches!(status, 408 | 429 | 500 | 502 | 503 | 529));
+                let transient_status =
+                    upstream_status.is_none_or(super::is_retryable_same_target_status);
                 if kind.is_retryable() && !transient_status {
                     AiErrorKind::Unknown
                 } else {

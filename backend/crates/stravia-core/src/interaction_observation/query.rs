@@ -1781,7 +1781,17 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     query.push(")");
-                    query.build_query_as().fetch_all(pool).await?
+                    if let Some(slot) = super::store::current_sqlite_batch() {
+                        let mut guard = slot.tx.lock().await;
+                        if let Some(outer) = guard.as_mut() {
+                            query.build_query_as().fetch_all(&mut **outer).await?
+                        } else {
+                            drop(guard);
+                            query.build_query_as().fetch_all(pool).await?
+                        }
+                    } else {
+                        query.build_query_as().fetch_all(pool).await?
+                    }
                 }
                 Self::Postgres(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
@@ -2570,30 +2580,40 @@ fn refs_summary(
     refs: &[(i64, i64)],
     lengths: &std::collections::HashMap<i64, i64>,
 ) -> anyhow::Result<ContentSummary> {
-    let refs = refs
-        .iter()
-        .map(|(_, content_id)| {
-            let raw_len = lengths
-                .get(content_id)
-                .with_context(|| format!("referenced content {content_id} is missing"))?;
-            Ok(ContentRef {
-                content_id: *content_id,
-                raw_len: *raw_len,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(ContentSummary::new(refs))
+    refs_summary_filtered(refs, lengths, false)
+}
+
+fn refs_summary_filtered(
+    refs: &[(i64, i64)],
+    lengths: &std::collections::HashMap<i64, i64>,
+    skip_empty: bool,
+) -> anyhow::Result<ContentSummary> {
+    let mut resolved = Vec::with_capacity(refs.len());
+    for (_, content_id) in refs {
+        let raw_len = *lengths
+            .get(content_id)
+            .with_context(|| format!("referenced content {content_id} is missing"))?;
+        if skip_empty && raw_len == 0 {
+            continue;
+        }
+        resolved.push(ContentRef {
+            content_id: *content_id,
+            raw_len,
+        });
+    }
+    Ok(ContentSummary::new(resolved))
 }
 
 impl ObservationStore {
-    /// 输入取根 Run 最新 `user_input_recorded` 的引用，输出取最新可见块；只读引用与长度。
+    /// 输入取根 Run 最新 `user_input_recorded` 的引用，输出按 sequence 顺序取全部可见块的非空正文引用；只读引用与长度。
     async fn content_summaries(&self, interactions: &[String]) -> anyhow::Result<ContentSummaries> {
         let mut summaries = ContentSummaries::default();
         if interactions.is_empty() {
             return Ok(summaries);
         }
         let mut inputs: Vec<(String, i64)> = Vec::new();
-        let mut outputs: Vec<(String, i64)> = Vec::new();
+        let mut outputs: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
         for chunk in interactions.chunks(IN_LIST_BATCH) {
             match self {
                 Self::Sqlite(pool, _) => {
@@ -2609,15 +2629,19 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT interaction_id,MAX(sequence) AS sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") GROUP BY interaction_id");
+                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
                     for row in query.build().fetch_all(pool).await? {
-                        outputs.push((row.try_get("interaction_id")?, row.try_get("sequence")?));
+                        let id: String = row.try_get("interaction_id")?;
+                        outputs
+                            .entry(id)
+                            .or_default()
+                            .push(row.try_get("sequence")?);
                     }
                 }
                 Self::Postgres(pool, _) => {
@@ -2633,15 +2657,19 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,MAX(sequence) AS sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") GROUP BY interaction_id");
+                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
                     for row in query.build().fetch_all(pool).await? {
-                        outputs.push((row.try_get("interaction_id")?, row.try_get("sequence")?));
+                        let id: String = row.try_get("interaction_id")?;
+                        outputs
+                            .entry(id)
+                            .or_default()
+                            .push(row.try_get("sequence")?);
                     }
                 }
             }
@@ -2652,7 +2680,7 @@ impl ObservationStore {
         let sequences: Vec<i64> = inputs
             .iter()
             .map(|(_, sequence)| *sequence)
-            .chain(outputs.iter().map(|(_, sequence)| *sequence))
+            .chain(outputs.values().flatten().copied())
             .collect();
         let refs = self.event_refs(&sequences).await?;
         let content_ids: Vec<i64> = refs
@@ -2669,12 +2697,14 @@ impl ObservationStore {
                 .unwrap_or_default();
             summaries.input.insert(id, summary);
         }
-        for (id, sequence) in outputs {
-            let summary = refs
-                .get(&sequence)
-                .map(|refs| refs_summary(refs, &lengths))
-                .transpose()?
-                .unwrap_or_default();
+        for (id, sequences) in outputs {
+            let block_refs: Vec<(i64, i64)> = sequences
+                .into_iter()
+                .filter_map(|sequence| refs.get(&sequence))
+                .flatten()
+                .copied()
+                .collect();
+            let summary = refs_summary_filtered(&block_refs, &lengths, true)?;
             summaries.output.insert(id, summary);
         }
         Ok(summaries)
@@ -3009,7 +3039,7 @@ impl ObservationStore {
         Ok(owners)
     }
 
-    /// 最新可见块展开后的正文；Bundle 摘要与列表输出摘要共用同一取数规则。
+    /// 最新可见块展开后的正文；供 Bundle 摘要的 `latest_output_text` 使用。
     pub(super) async fn latest_visible_block_text(
         &self,
         interaction_id: &str,
@@ -3193,11 +3223,7 @@ mod tests {
     async fn client_errors_page_equal_start_times_across_record_kinds() -> anyhow::Result<()> {
         use crate::interaction_observation::store::{Admission, Rejection};
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3321,14 +3347,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_errors_live_window_ignores_upper_bound_clock_skew() -> anyhow::Result<()> {
+        use crate::interaction_observation::store::Rejection;
+
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(
+            pool,
+            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
+                std::path::Path::new(""),
+            )),
+        );
+        let at = 1_000i64;
+        let metadata = crate::interaction_observation::RequestMetadata::default();
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "skewed-rejection".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "decode".into(),
+                    code: "model_not_found".into(),
+                    status_code: 404,
+                    failure: None,
+                },
+                metadata: &metadata,
+                debug_enabled: false,
+                occurred_at: at,
+                started_at: at,
+                duration_ms: 0,
+            })
+            .await?;
+
+        // 严格上界（历史窗口）排除 started_at >= end_at 的记录；live_window 放开上界以免疫时钟偏差。
+        let historical = store
+            .client_errors(ClientErrorQuery {
+                start_at: Some(at - 100),
+                end_at: Some(at),
+                live_window: false,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(historical.total, 0);
+        assert!(historical.items.is_empty());
+
+        let live = store
+            .client_errors(ClientErrorQuery {
+                start_at: Some(at - 100),
+                end_at: Some(at - 10),
+                live_window: true,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(live.total, 1);
+        assert_eq!(live.items[0].id, "skewed-rejection");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interaction_summary_flags_failed_request_and_client_delivery() -> anyhow::Result<()> {
         use crate::interaction_observation::store::Admission;
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3642,11 +3724,7 @@ mod tests {
             AiItem, AiRequest, MessageContent, Role, ToolSpec,
         };
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3730,11 +3808,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_pending_input_estimate_sqlite() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         pending_input_estimate_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3746,11 +3820,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_net_input_requires_known_cache_sqlite() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         management_known_input_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3909,49 +3979,30 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!(
-            "stravia_obs_estimate_test_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_obs_estimate_test",
+            8,
+        )
+        .await?;
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let directory = tempfile::tempdir()?;
-                let store = ObservationStore::Postgres(
-                    pool.clone(),
-                    std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
-                        directory.path(),
-                    )?),
-                );
-                cleared_snapshot_scenario(&store).await?;
-                pending_input_estimate_scenario(&store).await?;
-                root_changes_scenario(&store).await?;
-                batched_debug_scenario(&store).await?;
-                management_known_input_scenario(&store).await?;
-                outside_window_token_scenario(&store).await?;
-                combined_filter_scenario(&store).await
-            }
-            .await;
-            pool.close().await;
-            result
+            let directory = tempfile::tempdir()?;
+            let store = ObservationStore::Postgres(
+                isolated.pool.clone(),
+                std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
+                    directory.path(),
+                )?),
+            );
+            cleared_snapshot_scenario(&store).await?;
+            pending_input_estimate_scenario(&store).await?;
+            root_changes_scenario(&store).await?;
+            batched_debug_scenario(&store).await?;
+            management_known_input_scenario(&store).await?;
+            outside_window_token_scenario(&store).await?;
+            combined_filter_scenario(&store).await
         }
         .await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
+        let cleanup = isolated.close().await;
         result?;
         cleanup?;
         Ok(())
@@ -4116,11 +4167,7 @@ mod tests {
         let index = std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
             directory.path(),
         )?);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(pool.clone(), index.clone());
         cleared_snapshot_scenario(&store).await?;
         batched_debug_scenario(&store).await
@@ -4186,29 +4233,42 @@ mod tests {
     }
 
     async fn batched_debug_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        // 先写入根节点，再顺序写入 902 个子节点（带 follow_up 合并提交，避免并发更新同一父行锁争用），保持完整数据规模与真实写路径。
         for n in 0..903 {
             let id = format!("debug-node-{n:04}");
-            admit_chain_run(
-                store,
-                &id,
-                &id,
-                "debug-node-0000",
-                (n > 0).then_some("debug-node-0000"),
-                1,
-                n != 0,
-            )
-            .await?;
+            let parent = (n > 0).then_some("debug-node-0000");
+            let follow_up = [RunEvent::NativeCompactionAssociated {
+                source_generation_id: None,
+                source_operation_id: None,
+                registration_id: id.clone(),
+            }];
             store
-                .persist_run_event(
-                    &id,
-                    &id,
-                    &RunEvent::NativeCompactionAssociated {
-                        source_generation_id: None,
-                        source_operation_id: None,
-                        registration_id: id.clone(),
+                .admit(Admission {
+                    metadata: None,
+                    start: &RunStart {
+                        id: id.clone(),
+                        principal: "owner".into(),
+                        api_key_id: None,
+                        api_key_name: None,
+                        route_id: "route".into(),
+                        model_display_name: None,
+                        ingress_protocol: "responses".into(),
                     },
-                    2,
-                )
+                    interaction_id: &id,
+                    generation_root_id: (n > 0).then_some("debug-node-0000"),
+                    generation_parent_id: None,
+                    has_new_user: true,
+                    ingress_received_at: 1,
+                    parent_run_id: parent,
+                    parent_interaction_id: parent,
+                    debug_enabled: n != 0,
+                    inferred_retry: false,
+                    grouping_reason: if n > 0 { "new_user" } else { "new_root" },
+                    diagnostic_source_run_id: None,
+                    interrupt_parent: n > 0,
+                    follow_ups: &follow_up,
+                    now: 2,
+                })
                 .await?;
         }
         let filters = ForestQuery {
@@ -4376,11 +4436,7 @@ mod tests {
     #[tokio::test]
     async fn root_changes_omit_unchanged_siblings_and_update_token_membership() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4636,11 +4692,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_hides_roots_below_chain_token_total() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4707,11 +4759,7 @@ mod tests {
     #[tokio::test]
     async fn forest_chain_token_filter_paginates_and_counts_over_all_matching_roots()
     -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4775,11 +4823,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_snapshot_watermark_tracks_retained_events_and_cleanup() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4944,11 +4988,7 @@ mod tests {
 
     #[tokio::test]
     async fn chain_token_filter_includes_root_history_outside_window() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         outside_window_token_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -5053,11 +5093,7 @@ mod tests {
     #[tokio::test]
     async fn chain_token_filter_combines_root_member_filters_and_pagination() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         combined_filter_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(

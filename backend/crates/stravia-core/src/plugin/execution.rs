@@ -64,7 +64,7 @@ impl VendorRequest {
         let input = match self {
             Self::Infer(request) | Self::Compact(request) => {
                 let (provider, input) =
-                    stravia_vendor_sdk::guest::encode_protocol_selection(&provider, &request)?;
+                    stravia_vendor_runtime::encode_protocol_selection(&provider, &request)?;
                 return Ok((
                     operation.into(),
                     stravia_vendor_sdk::wit::types::OperationInput { provider, input },
@@ -106,7 +106,6 @@ pub(crate) struct VendorEvent {
 pub(crate) struct VendorExecution {
     pub(crate) output: OperationOutput,
     pub(crate) publication: VendorPublicationFence,
-    pub(crate) proxy: stravia_web_access::OutboundProxyMode,
     /// Persisted credential generation actually used by the successful attempt.
     /// Unpersisted sessions have neither a version nor an OAuth connection.
     pub(crate) credential_version: Option<ProviderCredentialVersion>,
@@ -130,6 +129,7 @@ pub(crate) struct AtomicConversationContext {
 pub(crate) struct ModelTurnRegistration {
     model_turn_id: String,
     atomic_state: AtomicConversationContext,
+    atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
     state: Mutex<Option<u64>>,
 }
 
@@ -138,21 +138,41 @@ impl ModelTurnRegistration {
         Self {
             model_turn_id,
             atomic_state,
+            atomic_lease: None,
             state: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_atomic_lease(
+        mut self,
+        atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
+    ) -> Self {
+        self.atomic_lease = atomic_lease;
+        self
+    }
+
+    pub(crate) fn atomic_lease(&self) -> Option<&crate::plugin::atomic_lease::AtomicLeaseGuard> {
+        self.atomic_lease.as_ref()
     }
 
     async fn register(
         &self,
         store: &PluginStore,
         provider_id: &str,
-    ) -> Result<(u64, bool), PluginStorageError> {
+    ) -> Result<(u64, bool, bool), PluginStorageError> {
         let mut state = self.state.lock().await;
+        if let Some(lease) = &self.atomic_lease {
+            lease.flush_pending_model_turns().await?;
+        }
         let cursor = store
             .register_model_turn(&self.atomic_state, &self.model_turn_id, provider_id, *state)
             .await?;
         *state = Some(cursor.index);
-        Ok((cursor.index, cursor.mixed_providers))
+        Ok((
+            cursor.index,
+            cursor.mixed_providers,
+            cursor.lineage_branched,
+        ))
     }
 }
 
@@ -216,7 +236,7 @@ pub(crate) struct PreparedVendorExecution {
     provider_id: String,
     provider: ProviderSnapshot,
     oauth_connection_id: Option<String>,
-    use_proxy: bool,
+    proxy_mode: String,
     origins: NetworkPolicy,
     kind: Operation,
     /// ADR-0073：连接快照锁定的凭据代际，供上游凭据拒绝的条件写比对。
@@ -262,8 +282,8 @@ impl PreparedVendorExecution {
         self.oauth_connection_id.as_deref()
     }
 
-    pub(crate) fn use_proxy(&self) -> bool {
-        self.use_proxy
+    pub(crate) fn proxy_mode(&self) -> &str {
+        &self.proxy_mode
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -578,7 +598,7 @@ impl Gateway {
                     .as_ref()
                     .map(|credential| credential.status_version),
             };
-            let (mut provider, use_proxy, origins) = provider_snapshot(
+            let (mut provider, proxy_mode, origins) = provider_snapshot(
                 &plugin,
                 descriptor,
                 &connection,
@@ -602,7 +622,7 @@ impl Gateway {
                 provider_id: provider_id.to_owned(),
                 provider,
                 oauth_connection_id,
-                use_proxy,
+                proxy_mode,
                 origins,
                 kind,
                 credential_version,
@@ -638,7 +658,7 @@ impl Gateway {
                     .provider
                     .operation_metadata
                     .remove("catalog_models");
-                let (mut provider, use_proxy, origins) = provider_snapshot(
+                let (mut provider, proxy_mode, origins) = provider_snapshot(
                     &prepared.plugin,
                     prepared.descriptor(),
                     &current,
@@ -658,7 +678,7 @@ impl Gateway {
                         .insert("catalog_models".into(), models);
                 }
                 prepared.provider = provider;
-                prepared.use_proxy = use_proxy;
+                prepared.proxy_mode = proxy_mode;
                 prepared.origins = origins;
                 prepared.credential_version = ProviderCredentialVersion {
                     provider_revision: current.provider.revision,
@@ -783,6 +803,8 @@ impl Gateway {
                     | "model_turn_id"
                     | "model_turn_index"
                     | "model_turn_mixed_providers"
+                    | "atomic_lineage_branched"
+                    | "atomic_admission_id"
                     | CLIENT_INSTALLATION_ID
                     | "egress_protocol"
                     | "egress_base_url"
@@ -802,43 +824,70 @@ impl Gateway {
             "model_turn_id",
             "model_turn_index",
             "model_turn_mixed_providers",
+            "atomic_lineage_branched",
+            "atomic_admission_id",
         ] {
             prepared.provider.operation_metadata.remove(key);
         }
         if matches!(prepared.kind, Operation::Infer | Operation::Compact)
             && let Some(registration) = &context.model_turn_registration
         {
-            let (index, mixed_providers) = tokio::select! {
-                biased;
-                _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
-                () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
-                result = async {
-                    // The durable commit may complete while the caller is cancelled. Keep
-                    // its result in the turn resource even if the dispatch future is dropped.
-                    let registration = registration.clone();
-                    let store = self.vendor_plugins.store.clone();
-                    let provider_id = prepared.provider_id.clone();
-                    tokio::spawn(async move { registration.register(&store, &provider_id).await })
-                        .await
-                        .map_err(|_| RuntimeError::from_guest(ErrorKind::Trapped, "model turn registration task failed".into(), None))?
-                        .map_err(|error| {
-                            let failure = plugin_storage_failure(error);
-                            RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
-                        })
-                } => result?,
-            };
-            prepared.provider.operation_metadata.insert(
-                "model_turn_id".into(),
-                Value::String(registration.model_turn_id.clone()),
-            );
-            prepared
-                .provider
-                .operation_metadata
-                .insert("model_turn_index".into(), Value::from(index));
-            prepared.provider.operation_metadata.insert(
-                "model_turn_mixed_providers".into(),
-                Value::Bool(mixed_providers),
-            );
+            let is_builtin_base = prepared.plugin.component.descriptor().vendor_id == "base";
+            if is_builtin_base && let Some(lease) = &registration.atomic_lease {
+                if let Some(failure) = lease.failure() {
+                    let failure = plugin_storage_failure(failure.into());
+                    return Err(RuntimeError::from_guest(
+                        failure.kind,
+                        failure.message,
+                        failure.upstream_status,
+                    )
+                    .into());
+                }
+                lease.defer_model_turn(
+                    registration.model_turn_id.clone(),
+                    prepared.provider_id.clone(),
+                );
+            } else {
+                let (index, mixed_providers, lineage_branched) = tokio::select! {
+                    biased;
+                    _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                    () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+                    result = async {
+                        // The durable commit may complete while the caller is cancelled. Keep
+                        // its result in the turn resource even if the dispatch future is dropped.
+                        let registration = registration.clone();
+                        let store = self.vendor_plugins.store.clone();
+                        let provider_id = prepared.provider_id.clone();
+                        tokio::spawn(async move { registration.register(&store, &provider_id).await })
+                            .await
+                            .map_err(|_| RuntimeError::from_guest(ErrorKind::Trapped, "model turn registration task failed".into(), None))?
+                            .map_err(|error| {
+                                let failure = plugin_storage_failure(error);
+                                RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
+                            })
+                    } => result?,
+                };
+                prepared.provider.operation_metadata.insert(
+                    "model_turn_id".into(),
+                    Value::String(registration.model_turn_id.clone()),
+                );
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert("model_turn_index".into(), Value::from(index));
+                prepared.provider.operation_metadata.insert(
+                    "model_turn_mixed_providers".into(),
+                    Value::Bool(mixed_providers),
+                );
+                prepared.provider.operation_metadata.insert(
+                    "atomic_lineage_branched".into(),
+                    Value::Bool(lineage_branched),
+                );
+                prepared.provider.operation_metadata.insert(
+                    "atomic_admission_id".into(),
+                    Value::String(registration.atomic_state.admission_id.to_string()),
+                );
+            }
         }
         if let Some(affinity) = &context.websocket_affinity {
             prepared
@@ -855,7 +904,7 @@ impl Gateway {
                 prepared.data_epoch,
                 Some(prepared.provider_id),
                 None,
-                prepared.use_proxy,
+                &prepared.proxy_mode,
                 prepared.origins,
                 prepared.provider,
                 request,
@@ -931,11 +980,12 @@ impl Gateway {
             Value::String(provider.protocol.clone()),
         );
         apply_host_metadata(&mut provider.operation_metadata);
-        let use_proxy = provider
+        let proxy_mode = provider
             .operation_metadata
-            .get("use_proxy")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .get("proxy_mode")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::outbound_proxy::PROXY_MODE_SYSTEM)
+            .to_owned();
 
         self.execute_vendor_input(
             session.plugin.clone(),
@@ -943,7 +993,7 @@ impl Gateway {
             current_epoch,
             None,
             Some(session.private_state.clone()),
-            use_proxy,
+            &proxy_mode,
             session.origins.clone(),
             provider,
             request,
@@ -1043,7 +1093,7 @@ impl Gateway {
         data_epoch: i64,
         provider_id: Option<String>,
         session_state: Option<Arc<Mutex<Option<Vec<u8>>>>>,
-        use_proxy: bool,
+        proxy_mode: &str,
         origins: NetworkPolicy,
         provider: ProviderSnapshot,
         request: VendorRequest,
@@ -1062,7 +1112,7 @@ impl Gateway {
             .descriptor()
             .provider(&provider.provider_id)
             .ok_or_else(|| anyhow::anyhow!("vendor operation profile is unavailable"))?;
-        let proxy = self.vendor_proxy_snapshot(use_proxy).await?;
+        let proxy = self.vendor_proxy_snapshot(proxy_mode).await?;
         if context.cancellation.is_cancelled() {
             return Err(RuntimeError::Cancelled.into());
         }
@@ -1102,14 +1152,13 @@ impl Gateway {
             None
         };
         operation.ensure_current()?;
-        let web_proxy = proxy.web_access_mode();
         let network = VendorNetwork::new(
             Arc::clone(&self.vendor_transport),
             super::network::VendorNetworkConfig {
                 shapes: Arc::clone(&plugin.shapes),
                 resolver: Arc::clone(&self.vendor_resolver),
             },
-            proxy.into_settings(),
+            proxy,
             origins,
             operation.clone(),
             context.cancellation.clone(),
@@ -1213,7 +1262,6 @@ impl Gateway {
         Ok(VendorExecution {
             output,
             publication,
-            proxy: web_proxy,
             credential_version: None,
             oauth_connection_id: None,
             protocol,
@@ -1248,8 +1296,8 @@ fn provider_snapshot(
     discovery_source: Option<&str>,
     context: &VendorCallContext,
     installation_id: &str,
-) -> anyhow::Result<(ProviderSnapshot, bool, NetworkPolicy)> {
-    let use_proxy = connection.provider.use_proxy;
+) -> anyhow::Result<(ProviderSnapshot, String, NetworkPolicy)> {
+    let proxy_mode = connection.provider.proxy_mode.clone();
     let options = json_object(&connection.provider.vendor_options, "provider options")?;
     let saved_credentials = connection_credentials(&connection.provider)?;
     let channel = connection
@@ -1350,7 +1398,7 @@ fn provider_snapshot(
             client_headers: filtered_client_headers(&context.client_headers, selected_channel),
             operation_metadata,
         },
-        use_proxy,
+        proxy_mode,
         origins,
     ))
 }
@@ -1618,7 +1666,7 @@ fn same_provider_generation(left: &Provider, right: &Provider) -> bool {
         && left.adapter_credentials == right.adapter_credentials
         && left.vendor_options == right.vendor_options
         && left.auth_mode == right.auth_mode
-        && left.use_proxy == right.use_proxy
+        && left.proxy_mode == right.proxy_mode
         && left.is_enabled == right.is_enabled
         && left.updated_at == right.updated_at
 }
@@ -1961,8 +2009,7 @@ mod tests {
     async fn registration_freezes_interleaved_turns_and_accumulates_provider_evidence()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = PluginStore::sqlite(pool);
         let context = AtomicConversationContext {
             principal: "turn-registration".into(),
@@ -1979,15 +2026,18 @@ mod tests {
             .await?;
         let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
         let b = ModelTurnRegistration::new("turn-b".into(), context);
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(b.register(&store, "provider-a").await?, (1, false));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(a.register(&store, "provider-b").await?, (0, true));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, true));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
+        assert_eq!(b.register(&store, "provider-a").await?, (1, false, false));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
+        assert_eq!(a.register(&store, "provider-b").await?, (0, true, false));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, true, false));
         let c = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
-        assert_eq!(c.register(&store, "provider-a").await?, (2, true));
+        assert_eq!(c.register(&store, "provider-a").await?, (2, true, false));
         let recreated = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
-        assert_eq!(recreated.register(&store, "provider-a").await?, (2, true));
+        assert_eq!(
+            recreated.register(&store, "provider-a").await?,
+            (2, true, false)
+        );
 
         let second_context = AtomicConversationContext {
             principal: "same-turn-registration".into(),
@@ -2003,14 +2053,89 @@ mod tests {
             )
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
-        assert_eq!(first.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(first.register(&store, "provider-b").await?, (0, true));
+        assert_eq!(
+            first.register(&store, "provider-a").await?,
+            (0, false, false)
+        );
+        assert_eq!(
+            first.register(&store, "provider-b").await?,
+            (0, true, false)
+        );
         let next = ModelTurnRegistration::new("next".into(), second_context.clone());
-        assert_eq!(next.register(&store, "provider-a").await?, (1, true));
+        assert_eq!(next.register(&store, "provider-a").await?, (1, true, false));
         let recreated_next = ModelTurnRegistration::new("next".into(), second_context);
         assert_eq!(
             recreated_next.register(&store, "provider-a").await?,
-            (1, true)
+            (1, true, false)
+        );
+
+        // Verify fork_count -> branched flag: first child is linear (false), second fork from
+        // the same parent checkpoint is branched (true).
+        let parent_admission = uuid::Uuid::new_v4();
+        let parent_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &parent_admission.to_string(),
+                None,
+                &parent_lease.to_string(),
+            )
+            .await?;
+        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        store
+            .checkpoint_atomic_state(
+                "fork-principal",
+                &parent_admission.to_string(),
+                &checkpoint_id,
+                &parent_lease.to_string(),
+            )
+            .await?;
+
+        let child1_admission = uuid::Uuid::new_v4();
+        let child1_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &child1_admission.to_string(),
+                Some(&checkpoint_id),
+                &child1_lease.to_string(),
+            )
+            .await?;
+        let child1 = ModelTurnRegistration::new(
+            "child1-turn".into(),
+            AtomicConversationContext {
+                principal: "fork-principal".into(),
+                admission_id: child1_admission,
+                atomic_lease_id: child1_lease,
+            },
+        );
+        assert_eq!(
+            child1.register(&store, "provider-a").await?,
+            (0, false, false)
+        );
+
+        // Second child from the same parent checkpoint marks lineage branched = true.
+        let child2_admission = uuid::Uuid::new_v4();
+        let child2_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &child2_admission.to_string(),
+                Some(&checkpoint_id),
+                &child2_lease.to_string(),
+            )
+            .await?;
+        let child2 = ModelTurnRegistration::new(
+            "child2-turn".into(),
+            AtomicConversationContext {
+                principal: "fork-principal".into(),
+                admission_id: child2_admission,
+                atomic_lease_id: child2_lease,
+            },
+        );
+        assert_eq!(
+            child2.register(&store, "provider-a").await?,
+            (0, false, true)
         );
         Ok(())
     }

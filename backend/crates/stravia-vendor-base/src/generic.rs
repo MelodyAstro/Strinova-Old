@@ -6,13 +6,12 @@ use stravia_vendor_common::thinking;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use stravia_protocol_codec::codec::openai::compatible::chat_completions::OpenAIChatCompletionsV1;
-use stravia_runtime_contract::protocol::ids::{
+use stravia_protocol_contract::protocol::ids::{
     ANTHROPIC_MESSAGES_2023_06_01, COHERE_CHAT_V2, GATEWAY_LANGUAGE_MODEL_V4,
     GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, OPEN_RESPONSES_2026_04_24,
     OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol,
 };
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_sdk::net::{ConnectRequest, Fields, Request};
 use stravia_vendor_sdk::{
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -123,8 +122,9 @@ pub(crate) fn execute_inference(
     if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
         thinking::apply(vendor_id, provider, protocol, &mut request)?;
     }
+    stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = protocol == OPEN_RESPONSES_PROTOCOL
-        && stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
     let reasoning_source = if provider.provider_id == "custom" && protocol == OPENAI_CHAT_PROTOCOL {
         selected_custom_reasoning_field(&provider.options)
     } else {
@@ -132,7 +132,7 @@ pub(crate) fn execute_inference(
     };
     let mut encoded = crate::parameters::encode(provider, protocol, request)?;
     prepare_custom_reasoning_history(provider, protocol, reasoning_source, &mut encoded.body);
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     set_header(&mut headers, "content-type", "application/json".into());
     apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
     append_official_session_headers(vendor_id, provider, &mut headers);
@@ -180,12 +180,10 @@ pub(crate) fn execute_inference(
             encoded.body,
             preserve_upstream_errors,
             classify_open_responses_error,
-        )
-        .map(Box::new)
-        .map(OperationOutput::Infer);
+        );
     }
     prepare_gemini_imported_tool_history(protocol, model, &url, &mut encoded.body);
-    let body = stravia_runtime_contract::json::to_vec(&encoded.body).map_err(|error| {
+    let body = stravia_protocol_contract::json::to_vec(&encoded.body).map_err(|error| {
         common::plugin_error(
             ErrorKind::Invalid,
             format!("failed to serialize codec request: {error}"),
@@ -203,8 +201,8 @@ pub(crate) fn execute_inference(
         &crate::net_options(),
     )?;
     if protocol == OPEN_RESPONSES_PROTOCOL {
-        let decoded = if preserve_upstream_errors {
-            stravia_vendor_common::common::decode_ai_response_preserving_upstream_errors(
+        return if preserve_upstream_errors {
+            stravia_vendor_common::common::decode_inference_preserving_upstream_errors(
                 host,
                 protocol,
                 response,
@@ -212,7 +210,7 @@ pub(crate) fn execute_inference(
                 classify_open_responses_error,
             )
         } else {
-            stravia_vendor_common::common::decode_ai_response_with_error_classifier(
+            stravia_vendor_common::common::decode_inference_with_error_classifier(
                 host,
                 protocol,
                 response,
@@ -220,11 +218,10 @@ pub(crate) fn execute_inference(
                 classify_open_responses_error,
             )
         };
-        return decoded.map(Box::new).map(OperationOutput::Infer);
     }
     if let Some(field) = reasoning_source {
-        let adapter = OpenAIChatCompletionsV1::with_response_reasoning_field(field);
-        return crate::decode_inference_with_adapter(host, &adapter, response);
+        let options = serde_json::json!({ "response_reasoning_field": field });
+        return common::decode_inference_with_options(host, protocol, response, Some(&options));
     }
     crate::decode_inference(host, protocol, response)
 }
@@ -621,23 +618,46 @@ fn append_official_session_headers(
     provider: &ProviderSnapshot,
     headers: &mut Fields,
 ) {
-    // OpenRouter 明确支持 sticky/grouping；不能把私有头普发给其它兼容 API。
-    // https://openrouter.ai/docs/guides/best-practices/prompt-caching
-    if vendor_id == "openrouter"
-        && let Some(affinity) = common::session_affinity(provider)
-    {
-        // 官方只要求稳定、至多 256 字符；固定摘要保留完整源身份并使 Unicode/
-        // 控制字符适用于 HTTP header，不把源字符串的空白当作可丢弃内容。
-        let mut digest = Sha256::new();
-        digest.update(b"stravia-openrouter-session-v1\0");
-        digest.update(affinity.as_bytes());
-        let mut session = String::with_capacity(64);
-        for byte in digest.finalize() {
-            use std::fmt::Write as _;
-            write!(&mut session, "{byte:02x}").expect("writing to String");
+    let Some(affinity) = common::session_affinity(provider) else {
+        return;
+    };
+    match vendor_id {
+        // OpenRouter 明确支持 sticky/grouping；不能把私有头普发给其它兼容 API。
+        // https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        "openrouter" => {
+            // 官方只要求稳定、至多 256 字符；固定摘要保留完整源身份并使 Unicode/
+            // 控制字符适用于 HTTP header，不把源字符串的空白当作可丢弃内容。
+            set_header(
+                headers,
+                "x-session-id",
+                hashed_session_id(b"stravia-openrouter-session-v1\0", "", affinity),
+            );
         }
-        set_header(headers, "x-session-id", session);
+        // OpenCode Console / Go 要求按会话发送稳定的 x-opencode-session 以复用路由与前缀缓存。
+        // https://opencode.ai/docs/console/go#where-can-i-use-it
+        // https://opencode.ai/docs/console/harnesses#sessions
+        "opencode" | "opencode-go" => {
+            set_header(
+                headers,
+                "x-opencode-session",
+                hashed_session_id(b"stravia-opencode-session-v1\0", "ses_", affinity),
+            );
+        }
+        _ => {}
     }
+}
+
+fn hashed_session_id(domain: &[u8], prefix: &str, affinity: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    digest.update(affinity.as_bytes());
+    let mut session = String::with_capacity(prefix.len() + 64);
+    session.push_str(prefix);
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        write!(&mut session, "{byte:02x}").expect("writing to String");
+    }
+    session
 }
 
 fn apply_auth_headers(
@@ -673,6 +693,9 @@ fn apply_auth_headers(
         if let Some(value) = setting(provider, "xTitle").filter(|v| !v.trim().is_empty()) {
             headers.append("X-Title", value);
         }
+    }
+    if matches!(vendor_id, "opencode" | "opencode-go") {
+        set_header(headers, "user-agent", crate::OPENCODE_USER_AGENT.to_owned());
     }
     Ok(())
 }
@@ -1621,31 +1644,43 @@ mod tests {
     }
 
     #[test]
-    fn gemini_import_control_supports_major_three_minor_versions_only() {
+    fn gemini_import_control_supports_gemini_3_and_newer_versioned_models() {
         let original = json!({"contents":[
             {"role":"user","parts":[{"text":"weather"}]},
             {"role":"model","parts":[{"functionCall":{"id":"a","name":"weather","args":{"city":"Paris"}}},{"functionCall":{"id":"b","name":"weather","args":{"city":"London"}}}]},
             {"role":"user","parts":[{"functionResponse":{"id":"a","name":"weather","response":{"temp":15}}},{"functionResponse":{"id":"b","name":"weather","response":{"temp":12}}}]}
         ]});
-        for model in ["gemini-3.8-flash", "gemini-3.1-pro-preview"] {
+        for model in [
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4.1-pro",
+            "models/gemini-4-neon",
+            "gemini-5-pro",
+        ] {
             let mut body = original.clone();
+            let path_model = model.strip_prefix("models/").unwrap_or(model);
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                "https://generativelanguage.googleapis.com/v1beta/models/{path_model}:generateContent"
             );
             prepare_gemini_imported_tool_history(GEMINI_PROTOCOL, model, &url, &mut body);
             assert_eq!(strict_gemini_consumer(&body), Ok(()), "{model}");
             let mut expected = original.clone();
             expected["contents"][1]["parts"][0]["thoughtSignature"] =
                 json!("skip_thought_signature_validator");
-            assert_eq!(body, expected);
+            assert_eq!(body, expected, "{model}");
         }
         for model in [
-            "gemini-30-flash",
             "gemini-2.5-pro",
-            "gemini-4.1-pro",
+            "gemini-2.0-flash",
+            "gemini-03-flash",
+            "gemini-04-neon",
             "gemini-flash-latest",
             "gemini-3.x-pro",
             "gemini-3.-pro",
+            "gemini-4",
+            "gemini-4-",
         ] {
             let mut body = original.clone();
             let url = format!(
@@ -1844,5 +1879,96 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn opencode_requests_send_versioned_user_agent_and_stable_session_header() {
+        let header_value = |headers: &Fields, name: &str| -> Option<String> {
+            headers
+                .iter()
+                .find(|field| field.name.eq_ignore_ascii_case(name))
+                .map(|field| String::from_utf8(field.bytes.clone()).unwrap())
+        };
+
+        for vendor_id in ["opencode", "opencode-go"] {
+            let mut snapshot = provider(OPENAI_CHAT_PROTOCOL, "oc_sk_test");
+            snapshot.provider_id = vendor_id.into();
+            snapshot.base_url = if vendor_id == "opencode-go" {
+                "https://opencode.ai/inference/go/openai/v1".into()
+            } else {
+                "https://opencode.ai/inference/openai/v1".into()
+            };
+            snapshot
+                .operation_metadata
+                .insert("session_affinity".into(), json!("chain-root-1"));
+
+            let mut headers = Fields::new();
+            apply_auth_headers(vendor_id, &snapshot, OPENAI_CHAT_PROTOCOL, &mut headers).unwrap();
+            append_official_session_headers(vendor_id, &snapshot, &mut headers);
+            assert_eq!(
+                header_value(&headers, "user-agent").as_deref(),
+                Some(crate::OPENCODE_USER_AGENT)
+            );
+            let session_one = header_value(&headers, "x-opencode-session")
+                .expect("OpenCode session header is set");
+            assert!(session_one.starts_with("ses_"), "{session_one}");
+            assert_eq!(session_one.len(), 4 + 64);
+
+            // Same affinity produces the exact same session ID; different affinity differs.
+            let mut repeat_headers = Fields::new();
+            append_official_session_headers(vendor_id, &snapshot, &mut repeat_headers);
+            assert_eq!(
+                header_value(&repeat_headers, "x-opencode-session").as_deref(),
+                Some(session_one.as_str())
+            );
+
+            snapshot
+                .operation_metadata
+                .insert("session_affinity".into(), json!("chain-root-2"));
+            let mut other_headers = Fields::new();
+            append_official_session_headers(vendor_id, &snapshot, &mut other_headers);
+            assert_ne!(
+                header_value(&other_headers, "x-opencode-session").as_deref(),
+                Some(session_one.as_str())
+            );
+
+            // Without host session affinity, do not fabricate a random session ID.
+            snapshot.operation_metadata.remove("session_affinity");
+            let mut no_session = Fields::new();
+            append_official_session_headers(vendor_id, &snapshot, &mut no_session);
+            assert_eq!(header_value(&no_session, "x-opencode-session"), None);
+
+            // Discovery and connection check also send the Stravia User-Agent.
+            let check =
+                connection_check_request(vendor_id, &snapshot, OPENAI_CHAT_PROTOCOL).unwrap();
+            assert_eq!(
+                header_value(&check.headers, "user-agent").as_deref(),
+                Some(crate::OPENCODE_USER_AGENT)
+            );
+            let discovery =
+                model_discovery_request(vendor_id, &snapshot, &DiscoverRequest { cursor: None })
+                    .unwrap();
+            assert_eq!(
+                header_value(&discovery.headers, "user-agent").as_deref(),
+                Some(crate::OPENCODE_USER_AGENT)
+            );
+        }
+
+        // Unrelated compatible vendors do not receive OpenCode headers.
+        let mut other = provider(OPENAI_CHAT_PROTOCOL, "sk-other");
+        other
+            .operation_metadata
+            .insert("session_affinity".into(), json!("chain-root-1"));
+        let mut other_headers = Fields::new();
+        apply_auth_headers(
+            "openai-compatible",
+            &other,
+            OPENAI_CHAT_PROTOCOL,
+            &mut other_headers,
+        )
+        .unwrap();
+        append_official_session_headers("openai-compatible", &other, &mut other_headers);
+        assert_eq!(header_value(&other_headers, "user-agent"), None);
+        assert_eq!(header_value(&other_headers, "x-opencode-session"), None);
     }
 }

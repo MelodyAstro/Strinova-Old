@@ -14,8 +14,8 @@ mod messages {
 
 use std::collections::BTreeSet;
 
-use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::common;
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
@@ -30,7 +30,7 @@ const VENDOR_ID: &str = "antigravity";
 const CHANNEL: &str = "oauth";
 const SYSTEM_PROMPT_PREFIX_OPTION: &str = "system_prompt_prefix";
 const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=consumer)";
+const CLI_USER_AGENT: &str = "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)";
 
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([
@@ -74,7 +74,7 @@ pub fn descriptor() -> VendorDescriptor {
                 protocol: Some("google-gemini".into()),
                 protocols: Vec::new(),
                 static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
+                    stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
                         .to_string(),
                 )),
                 default_base_url: Some(BASE_URL.into()),

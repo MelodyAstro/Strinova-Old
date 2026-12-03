@@ -15,6 +15,7 @@ mod provider_model_records;
 mod thinking_map;
 use model_discovery::RouteModelDiscoveryError;
 pub use model_records::RouteTargetStatus;
+pub(crate) use provider_model_records::sync_failure_cause;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +34,31 @@ pub struct UnbindRouteInput {
     pub route_id: String,
     pub provider_id: String,
     pub provider_model_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetGroupThinkingResetInput {
+    pub enabled: bool,
+    pub priority: i32,
+    pub model: String,
+    #[serde(default)]
+    pub provider_type: Option<String>,
+    pub level: ThinkingLevel,
+    #[serde(default)]
+    pub include_custom: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetGroupThinkingRegenerateInput {
+    pub enabled: bool,
+    pub priority: i32,
+    pub model: String,
+    #[serde(default)]
+    pub provider_type: Option<String>,
+    #[serde(default)]
+    pub include_custom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +157,8 @@ impl<'a> RouteModule<'a> {
         self.prepare_thinking_maps(&[], &mut input.targets).await?;
         self.ensure_thinking_controls_representable(&input.targets)
             .await?;
+        self.resolve_target_config_modes(&[], &mut input.targets)
+            .await?;
         self.create_record(input).await
     }
 
@@ -200,6 +228,8 @@ impl<'a> RouteModule<'a> {
             self.prepare_thinking_maps(&current.targets, targets)
                 .await?;
             self.ensure_thinking_controls_representable(targets).await?;
+            self.resolve_target_config_modes(&current.targets, targets)
+                .await?;
         }
         self.change_record(route_id, input).await
     }
@@ -300,12 +330,14 @@ impl<'a> RouteModule<'a> {
         copied_provider_id: &str,
     ) -> anyhow::Result<()> {
         let routes = self.list().await?;
-        for route in routes.into_iter().filter(|route| {
-            route
+        for route in routes {
+            if !route
                 .targets
                 .iter()
                 .any(|target| target.provider_id().as_str() == original_provider_id)
-        }) {
+            {
+                continue;
+            }
             let copied_targets = route
                 .targets
                 .iter()
@@ -333,6 +365,7 @@ impl<'a> RouteModule<'a> {
                     first_token_timeout_ms: Some(target.first_token_timeout_ms),
                     target_retry_budget: Some(target.target_retry_budget),
                     target_cooldown_ms: Some(target.target_cooldown_ms),
+                    config_mode: Some(target.config_mode),
                     thinking_level_map: target.thinking_level_map.clone(),
                 })
                 .collect::<Vec<_>>();
@@ -346,7 +379,8 @@ impl<'a> RouteModule<'a> {
                     first_token_timeout_ms: Some(target.first_token_timeout_ms),
                     target_retry_budget: Some(target.target_retry_budget),
                     target_cooldown_ms: Some(target.target_cooldown_ms),
-                    thinking_level_map: Vec::new(),
+                    config_mode: Some(target.config_mode),
+                    thinking_level_map: target.thinking_level_map,
                 }
             }));
 
@@ -414,6 +448,7 @@ impl<'a> RouteModule<'a> {
     }
 
     pub(crate) async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
+        let _guard = self.gw.route_media_mutation.lock().await;
         self.delete_record(route_id).await
     }
 
@@ -461,6 +496,7 @@ impl<'a> RouteModule<'a> {
                     first_token_timeout_ms: Some(first_token_timeout_ms),
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(target_cooldown_ms),
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 };
                 ensure_route_targets_valid(std::slice::from_ref(&target))?;
@@ -568,11 +604,30 @@ impl<'a> RouteModule<'a> {
                         first_token_timeout_ms: Some(first_token_timeout_ms),
                         target_retry_budget: Some(target_retry_budget),
                         target_cooldown_ms: Some(target_cooldown_ms),
+                        config_mode: Some(TargetConfigMode::Shared),
                         thinking_level_map: Vec::new(),
                     }],
                 })
                 .await;
         };
+        let provider_type = thinking_map::target_group_provider_type(&provider);
+        let mut shared_peer = None;
+        if one_click {
+            for target in &existing.targets {
+                if !target.enabled
+                    || target.priority != priority
+                    || target.model().as_str() != provider_model_id
+                    || target.config_mode != TargetConfigMode::Shared
+                {
+                    continue;
+                }
+                let peer_provider = self.get_provider(target.provider_id().as_str()).await?;
+                if thinking_map::target_group_provider_type(&peer_provider) == provider_type {
+                    shared_peer = Some(target);
+                    break;
+                }
+            }
+        }
         let mut targets = existing
             .targets
             .iter()
@@ -584,18 +639,52 @@ impl<'a> RouteModule<'a> {
                 first_token_timeout_ms: Some(target.first_token_timeout_ms),
                 target_retry_budget: Some(target.target_retry_budget),
                 target_cooldown_ms: Some(target.target_cooldown_ms),
+                config_mode: Some(target.config_mode),
                 thinking_level_map: target.thinking_level_map.clone(),
             })
             .collect::<Vec<_>>();
+        let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
+            if let Some(peer) = shared_peer {
+                let compatible = thinking_map::ensure_thinking_map_representable(
+                    &provider,
+                    &provider_model_id,
+                    &provider_model.metadata,
+                    &peer.thinking_level_map,
+                )
+                .is_ok();
+                if compatible {
+                    (
+                        peer.first_token_timeout_ms,
+                        peer.target_retry_budget,
+                        peer.target_cooldown_ms,
+                        peer.thinking_level_map.clone(),
+                    )
+                } else {
+                    (
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
+                        Vec::new(),
+                    )
+                }
+            } else {
+                (
+                    first_token_timeout_ms,
+                    target_retry_budget,
+                    target_cooldown_ms,
+                    Vec::new(),
+                )
+            };
         targets.push(CreateTarget {
             provider_id,
             model: provider_model_id,
             enabled: true,
             priority: Some(priority),
-            first_token_timeout_ms: Some(first_token_timeout_ms),
-            target_retry_budget: Some(target_retry_budget),
-            target_cooldown_ms: Some(target_cooldown_ms),
-            thinking_level_map: Vec::new(),
+            first_token_timeout_ms: Some(bound_timeout_ms),
+            target_retry_budget: Some(bound_retry_budget),
+            target_cooldown_ms: Some(bound_cooldown_ms),
+            config_mode: None,
+            thinking_level_map: bound_thinking_map,
         });
         self.change_locked(
             &existing.model_id,
@@ -608,7 +697,9 @@ impl<'a> RouteModule<'a> {
     }
 
     pub(crate) async fn unbind(&self, input: RouteUnbind) -> anyhow::Result<Option<RouteConfig>> {
+        let _guard = self.gw.route_media_mutation.lock().await;
         let route_id = normalize_name(&input.route_id, "model ID sent by clients")?;
+        let provider_id = input.provider_id.trim();
         let provider_model_id = normalize_model_id(&input.provider_model_id)?;
         let route = self
             .gw
@@ -621,8 +712,8 @@ impl<'a> RouteModule<'a> {
             .targets
             .iter()
             .filter(|target| {
-                target.provider_id().as_str() != input.provider_id
-                    || target.model().as_str() != provider_model_id.as_str()
+                target.provider_id().as_str() != provider_id
+                    || !same_target_model(target.model().as_str(), &provider_model_id)
             })
             .map(|target| CreateTarget {
                 provider_id: target.provider_id().clone().into(),
@@ -632,6 +723,7 @@ impl<'a> RouteModule<'a> {
                 first_token_timeout_ms: Some(target.first_token_timeout_ms),
                 target_retry_budget: Some(target.target_retry_budget),
                 target_cooldown_ms: Some(target.target_cooldown_ms),
+                config_mode: Some(target.config_mode),
                 thinking_level_map: target.thinking_level_map.clone(),
             })
             .collect::<Vec<_>>();
@@ -639,10 +731,10 @@ impl<'a> RouteModule<'a> {
             return Ok(Some(route));
         }
         if targets.is_empty() {
-            self.delete(&route.model_id).await?;
+            self.delete_record(&route.model_id).await?;
             return Ok(None);
         }
-        self.change(
+        self.change_locked(
             &route.model_id,
             UpdateRoute {
                 targets: Some(targets),
@@ -713,6 +805,26 @@ impl AdminService {
             .regenerate_thinking_map(route_id, target_id)
             .await
     }
+
+    pub async fn reset_target_group_thinking_mapping(
+        &self,
+        route_id: &str,
+        input: TargetGroupThinkingResetInput,
+    ) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw)
+            .reset_group_thinking_mapping(route_id, input)
+            .await
+    }
+
+    pub async fn regenerate_target_group_thinking_map(
+        &self,
+        route_id: &str,
+        input: TargetGroupThinkingRegenerateInput,
+    ) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw)
+            .regenerate_group_thinking_map(route_id, input)
+            .await
+    }
 }
 
 fn same_target_model(left: &str, right: &str) -> bool {
@@ -739,6 +851,7 @@ fn route_targets_for_update(route: &RouteConfig) -> Vec<CreateTarget> {
             first_token_timeout_ms: Some(target.first_token_timeout_ms),
             target_retry_budget: Some(target.target_retry_budget),
             target_cooldown_ms: Some(target.target_cooldown_ms),
+            config_mode: Some(target.config_mode),
             thinking_level_map: target.thinking_level_map.clone(),
         })
         .collect()

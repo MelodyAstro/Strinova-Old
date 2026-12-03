@@ -69,6 +69,7 @@ const id = $props.id()
 const titleId = `${id}-title`
 const editId = `${id}-edit`
 const descriptionId = $derived(description ? `${id}-description` : undefined)
+const hasControl = $derived(Boolean(children || value !== undefined || onedit))
 </script>
 
 <!--
@@ -80,15 +81,16 @@ const descriptionId = $derived(description ? `${id}-description` : undefined)
   data-layout={layout}
   data-nested={nested ? 'true' : undefined}
   class={cn(
-    // 单行设置保持 44px 的可点行高：标题行高 19.25px 加 24px 内边距只有 43.25px，低于触控与可读下限。
-    '@container/setting-row w-full min-w-0 py-3 min-h-11',
-    '[[data-slot=setting-row]+&]:border-t',
-    nested && 'ms-2 w-auto border-s ps-4',
+    // 统一单行设置最小高度（52px）并垂直居中；位于分组面板内时统一提供左右内边距与柔和悬停反馈。
+    '@container/setting-row flex min-h-13 w-full min-w-0 flex-col justify-center py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+    '[[data-slot=setting-row]+&]:border-t [[data-slot=setting-row]+&]:border-border/60',
+    'in-data-[slot=settings-section-panel]:px-4 in-data-[slot=settings-section-panel]:hover:bg-muted/35 dark:in-data-[slot=settings-section-panel]:hover:bg-muted/20',
     className,
   )}>
   <div
     class={cn(
       'flex min-w-0 gap-2',
+      nested && 'ms-2 border-s border-border ps-3.5 in-data-[slot=settings-section-panel]:ms-0',
       layout === 'inline'
         ? ['justify-between gap-4', description || note ? 'items-start' : 'items-center']
         : layout === 'stacked'
@@ -98,7 +100,16 @@ const descriptionId = $derived(description ? `${id}-description` : undefined)
               description || note ? '@min-[32rem]/setting-row:items-start' : '@min-[32rem]/setting-row:items-center',
             ],
     )}>
-    <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+    <div
+      class={cn(
+        'flex min-w-0 flex-1 flex-col gap-0.5',
+        hasControl &&
+          layout === 'auto' &&
+          !controlSize &&
+          (description || note
+            ? '@min-[32rem]/setting-row:min-w-40'
+            : '@min-[32rem]/setting-row:flex-none @min-[32rem]/setting-row:max-w-[45%]'),
+      )}>
       <div class="flex min-w-0 items-center gap-2">
         {#if labelFor}
           <Label id={titleId} for={labelFor} class="min-w-0 text-sm leading-snug font-medium">{title}</Label>
@@ -112,7 +123,7 @@ const descriptionId = $derived(description ? `${id}-description` : undefined)
       {/if}
       {@render note?.()}
     </div>
-    {#if children || value !== undefined || onedit}
+    {#if hasControl}
       <div
         data-slot="setting-row-control"
         style:--setting-control-width={controlSize ? fieldControlWidths[controlSize] : undefined}
@@ -122,7 +133,10 @@ const descriptionId = $derived(description ? `${id}-description` : undefined)
             ? 'shrink-0 justify-end'
             : layout === 'stacked'
               ? 'w-full'
-              : 'w-full @min-[32rem]/setting-row:w-auto @min-[32rem]/setting-row:shrink-0 @min-[32rem]/setting-row:justify-end',
+              : [
+                  'w-full @min-[32rem]/setting-row:w-auto @min-[32rem]/setting-row:justify-end',
+                  controlSize && '@min-[32rem]/setting-row:shrink-0',
+                ],
           controlSize && layout === 'auto' && '@min-[32rem]/setting-row:w-(--setting-control-width)',
         )}>
         {#if value !== undefined}
@@ -136,7 +150,9 @@ const descriptionId = $derived(description ? `${id}-description` : undefined)
             variant="outline"
             size="sm"
             aria-labelledby="{editId} {titleId}"
-            onclick={onedit}>{m.common_edit()}</Button>
+            onclick={onedit}>
+            {m.common_edit()}
+          </Button>
         {/if}
       </div>
     {/if}

@@ -43,23 +43,62 @@ pub fn retry_request_hash(request: &AiRequest) -> Result<[u8; 32], serde_json::E
     retry::request_hash(request)
 }
 
-struct HashWriter(Sha256);
+type NativeSha256Fn = fn(&[&[u8]]) -> [u8; 32];
 
-impl std::io::Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
+static NATIVE_SHA256: std::sync::OnceLock<NativeSha256Fn> = std::sync::OnceLock::new();
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+/// Registers a host-accelerated FIPS 180-4 SHA-256 implementation (for example
+/// `aws-lc-rs`) for canonical hashing without adding host-only crates to the
+/// Wasm-compatible contract crate.
+pub fn register_native_sha256(f: NativeSha256Fn) {
+    let _ = NATIVE_SHA256.set(f);
+}
+
+#[inline]
+pub(super) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
+    if let Some(f) = NATIVE_SHA256.get() {
+        return f(chunks);
     }
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    hasher.finalize().into()
+}
+
+const SCRATCH_MAX_RETAIN: usize = 256 * 1024;
+
+std::thread_local! {
+    static CANONICAL_JSON_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn with_serialized_json<R>(
+    value: &(impl serde::Serialize + ?Sized),
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, serde_json::Error> {
+    CANONICAL_JSON_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            let result = match serde_json::to_writer(&mut *buf, value) {
+                Ok(()) => Ok(f(&buf)),
+                Err(error) => Err(error),
+            };
+            if buf.capacity() > SCRATCH_MAX_RETAIN {
+                *buf = Vec::new();
+            }
+            result
+        } else {
+            let mut buf = Vec::new();
+            serde_json::to_writer(&mut buf, value)?;
+            Ok(f(&buf))
+        }
+    })
 }
 
 fn json_hash(value: &(impl serde::Serialize + ?Sized)) -> [u8; 32] {
-    let mut writer = HashWriter(Sha256::new());
-    serde_json::to_writer(&mut writer, value).expect("canonical JSON value must serialize");
-    writer.0.finalize().into()
+    with_serialized_json(value, |bytes| sha256_slices(&[bytes]))
+        .expect("canonical JSON value must serialize")
 }
 
 /// Produces the stable Provider prompt material used by cache routing.
@@ -76,11 +115,18 @@ pub fn item_hash(item: &AiItem) -> [u8; 32] {
     json_hash(&history_units(item))
 }
 
+/// Compares one item's canonical history units structurally without JSON
+/// serialization or hashing. Preserves item boundaries unlike
+/// [`history_items_equal`].
+pub fn item_equal(left: &AiItem, right: &AiItem) -> bool {
+    history_units(left) == history_units(right)
+}
+
 pub fn item_hashes(items: &[AiItem]) -> Vec<[u8; 32]> {
     items
         .iter()
         .flat_map(history_units)
-        .map(|value| json_hash(&value))
+        .map(|value| history_unit_hash(&value))
         .collect()
 }
 
@@ -618,7 +664,7 @@ pub fn append_history_context_hash_with_count(
     let units = history_units(item);
     let count = units.len();
     let hash = units.into_iter().fold(*previous, |previous, value| {
-        append_history_serialized_hash(previous, &value)
+        append_history_unit_hash(previous, &value)
     });
     (hash, count)
 }
@@ -645,21 +691,94 @@ pub fn append_history_value_hash(previous: [u8; 32], value: serde_json::Value) -
     append_history_serialized_hash(previous, &value)
 }
 
+fn assistant_text_json_envelope() -> (&'static str, &'static str) {
+    use std::sync::OnceLock;
+    static ENVELOPE: OnceLock<(String, String)> = OnceLock::new();
+    let (prefix, suffix) = ENVELOPE.get_or_init(|| {
+        let sentinel = AiItem::output_text("");
+        let rendered = serde_json::to_string(&HistoryUnit::Text {
+            item: &sentinel,
+            text: "\0",
+        })
+        .expect("assistant text unit must serialize");
+        let (prefix, suffix) = rendered
+            .split_once(r"\u0000")
+            .expect("sentinel JSON escape must appear verbatim");
+        (prefix.to_owned(), suffix.to_owned())
+    });
+    (prefix.as_str(), suffix.as_str())
+}
+
+fn needs_json_escape(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = u64::from_ne_bytes([b'"'; 8]);
+    const SLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        // 任意字节 < 0x20 时，无符号减 0x20 产生高位 1 且原字节最高位为 0；>= 0x20 绝不借位。
+        let has_ctrl = word.wrapping_sub(CTRL) & !word & HI;
+        let q = word ^ QUOTE;
+        let has_quote = q.wrapping_sub(LO) & !q & HI;
+        let s = word ^ SLASH;
+        let has_slash = s.wrapping_sub(LO) & !s & HI;
+        if (has_ctrl | has_quote | has_slash) != 0 {
+            return true;
+        }
+    }
+    remainder
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+fn history_unit_hash(unit: &HistoryUnit<'_>) -> [u8; 32] {
+    if let HistoryUnit::Text { item, text } = unit
+        && item.role == super::Role::Assistant
+        && !needs_json_escape(text.as_bytes())
+    {
+        let (prefix, suffix) = assistant_text_json_envelope();
+        return sha256_slices(&[prefix.as_bytes(), text.as_bytes(), suffix.as_bytes()]);
+    }
+    json_hash(unit)
+}
+
+fn append_history_unit_hash(previous: [u8; 32], unit: &HistoryUnit<'_>) -> [u8; 32] {
+    if let HistoryUnit::Text { item, text } = unit
+        && item.role == super::Role::Assistant
+        && !needs_json_escape(text.as_bytes())
+    {
+        let (prefix, suffix) = assistant_text_json_envelope();
+        let total_len = prefix.len() + text.len() + suffix.len();
+        let len = (total_len as u64).to_be_bytes();
+        return sha256_slices(&[
+            b"stravia-generation-chain-history-v1\0",
+            &previous,
+            &len,
+            prefix.as_bytes(),
+            text.as_bytes(),
+            suffix.as_bytes(),
+        ]);
+    }
+    append_history_serialized_hash(previous, unit)
+}
+
 fn append_history_serialized_hash(
     previous: [u8; 32],
     value: &(impl serde::Serialize + ?Sized),
 ) -> [u8; 32] {
-    // 长度前缀属于既有持久化指纹契约；先计数，再直接散列相同 JSON 字节。
-    let length = crate::json::serialized_len(&value)
-        .expect("model-visible provider-context unit must serialize as JSON");
-    let mut hasher = Sha256::new();
-    hasher.update(b"stravia-generation-chain-history-v1\0");
-    hasher.update(previous);
-    hasher.update((length as u64).to_be_bytes());
-    let mut writer = HashWriter(hasher);
-    serde_json::to_writer(&mut writer, &value)
-        .expect("model-visible provider-context unit must serialize as JSON");
-    writer.0.finalize().into()
+    // 长度前缀属于既有持久化指纹契约；单次序列化到复用缓冲后直接给出长度并整块散列。
+    with_serialized_json(value, |bytes| {
+        let len = (bytes.len() as u64).to_be_bytes();
+        sha256_slices(&[
+            b"stravia-generation-chain-history-v1\0",
+            &previous,
+            &len,
+            bytes,
+        ])
+    })
+    .expect("model-visible provider-context unit must serialize as JSON")
 }
 
 /// Fingerprints material and controls that can change Provider prompt-cache
@@ -674,10 +793,10 @@ pub fn history_request_controls_hash(request: &AiRequest) -> [u8; 32] {
 }
 
 fn request_controls_hash(request: &AiRequest, cache: bool) -> [u8; 32] {
-    let mut writer = HashWriter(Sha256::new());
-    serde_json::to_writer(&mut writer, &RequestControls { request, cache })
-        .expect("request controls must serialize as JSON");
-    writer.0.finalize().into()
+    with_serialized_json(&RequestControls { request, cache }, |bytes| {
+        sha256_slices(&[bytes])
+    })
+    .expect("request controls must serialize as JSON")
 }
 
 struct RequestControls<'a> {
@@ -779,16 +898,17 @@ impl serde::Serialize for ControlTools<'_> {
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+    sha256_slices(&[bytes])
 }
 
 pub fn hash_hex(hash: &[u8; 32]) -> String {
-    let mut output = String::with_capacity(hash.len() * 2);
-    for byte in hash {
-        use std::fmt::Write as _;
-        write!(&mut output, "{byte:02x}").expect("writing to a String cannot fail");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &byte) in hash.iter().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
-    output
+    String::from_utf8(out.to_vec()).expect("hex encoding is valid ASCII")
 }
 
 fn history_content_block_value(block: &ContentBlock) -> serde_json::Value {
@@ -1843,6 +1963,78 @@ mod tests {
                 &anthropic_output,
                 std::slice::from_ref(&changed)
             ));
+        }
+    }
+
+    #[test]
+    fn ignored_legacy_controls_do_not_change_canonical_history_identity() {
+        let baseline = AiRequest::new("model", Vec::new());
+        let mut legacy = serde_json::to_value(&baseline).unwrap();
+        legacy["parameters"]["extensions"] = serde_json::json!({"openai-chat": {"unknown": true}});
+        legacy["meta"]["vendor"] = serde_json::json!({
+            "ingress": {"unknown": {"nested": true}},
+            "egress": {},
+            "passthrough_safe": {}
+        });
+        let ignored: AiRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            history_request_controls_hash(&baseline),
+            history_request_controls_hash(&ignored),
+        );
+    }
+
+    #[test]
+    fn assistant_text_streaming_hash_and_item_equal_match_serialized_json() {
+        for byte in 0u8..=255 {
+            let expected = byte < 0x20 || byte == b'"' || byte == b'\\';
+            assert_eq!(
+                needs_json_escape(&[byte]),
+                expected,
+                "single byte {byte:#x}"
+            );
+            let mut block = [b'a'; 16];
+            block[7] = byte;
+            assert_eq!(
+                needs_json_escape(&block),
+                expected,
+                "offset 7 byte {byte:#x}"
+            );
+            block[7] = b'a';
+            block[8] = byte;
+            assert_eq!(
+                needs_json_escape(&block),
+                expected,
+                "offset 8 byte {byte:#x}"
+            );
+        }
+
+        let seed = hash_bytes(b"stravia-generation-chain-history-v1");
+        for sample in [
+            "",
+            "plain ascii 0123456789 !#$%&'()*+,-./:;<=>?@[]^_`{|}~",
+            "中文与 emoji 🚀 与多字节 UTF-8 混合文本",
+            "line1\nline2\t\"quoted\"\\backslash\x00\x1f",
+            &"e".repeat(4099),
+        ] {
+            let mut item = AiItem::output_text(sample);
+            let mut decorated = item.clone();
+            decorated.set_graph_metadata(
+                Some("msg_1".into()),
+                Some(AiItemStatus::Completed),
+                AiItemProvenance::Provider,
+                AiItemAudience::Client,
+            );
+            assert!(item_equal(&item, &decorated));
+            assert_eq!(item_hash(&item), item_hash(&decorated));
+            let units = history_units(&item);
+            assert_eq!(units.len(), 1);
+            assert_eq!(history_unit_hash(&units[0]), json_hash(&units[0]));
+            assert_eq!(
+                append_history_unit_hash(seed, &units[0]),
+                append_history_serialized_hash(seed, &units[0]),
+            );
+            item.content = MessageContent::Text(format!("{sample}!").into());
+            assert!(!item_equal(&item, &decorated));
         }
     }
 }

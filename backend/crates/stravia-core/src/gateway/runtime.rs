@@ -190,6 +190,11 @@ async fn open_storage_runtime(config: &GatewayConfig) -> anyhow::Result<StorageR
     let (storage_kind, storage, sqlite_pool, postgres_pool): StorageRuntime =
         match config.storage.backend {
             StorageBackendKind::Sqlite => {
+                #[cfg(any(test, feature = "test-support"))]
+                Box::pin(
+                    crate::test_support::seed_missing_sqlite_database_if_test_cache_active(&paths),
+                )
+                .await;
                 let pool = db::init_pool(&config.data_dir).await?;
                 migrations::migrate_sqlite(&pool, Some(&diagnostics)).await?;
                 let sqlite_storage = SqliteStorage::from_pool(pool.clone());
@@ -307,10 +312,12 @@ impl Gateway {
     }
 
     pub async fn new(config: GatewayConfig) -> anyhow::Result<Self> {
+        crate::content_store::install_native_sha256();
         Self::prepare(config).await?.start().await
     }
 
     pub async fn from_storage(config: GatewayConfig, storage: DynStorage) -> anyhow::Result<Self> {
+        crate::content_store::install_native_sha256();
         Self::from_storage_with_kind(
             config,
             storage,
@@ -367,12 +374,28 @@ impl Gateway {
         let paths = crate::data_paths::DataPaths::new(&config.data_dir);
         paths.prepare()?;
         let history_sqlite_pool = if sqlite_pool.is_none() && postgres_pool.is_none() {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .require_write_lease()
-                .connect("sqlite::memory:")
-                .await?;
-            migrations::migrate_sqlite(&pool, None).await?;
+            #[cfg(any(test, feature = "test-support"))]
+            let pool = if crate::test_support::is_shared_test_cache_active() {
+                Box::pin(crate::test_support::migrated_sqlite_pool()).await?
+            } else {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .require_write_lease()
+                    .connect("sqlite::memory:")
+                    .await?;
+                migrations::migrate_sqlite(&pool, None).await?;
+                pool
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let pool = {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .require_write_lease()
+                    .connect("sqlite::memory:")
+                    .await?;
+                migrations::migrate_sqlite(&pool, None).await?;
+                pool
+            };
             Some(pool)
         } else {
             sqlite_pool.clone()
@@ -561,17 +584,8 @@ impl Gateway {
             (None, None)
         };
         if let Some(store) = artifact_store.as_ref() {
-            let settings = storage
-                .settings()
-                .get("artifact_settings")
-                .await?
-                .map(|value| {
-                    serde_json::from_str::<stravia_runtime_contract::artifact::ArtifactSettings>(
-                        &value,
-                    )
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let raw = storage.settings().get("artifact_settings").await?;
+            let settings = crate::Gateway::parse_artifact_settings(raw.as_deref())?;
             store.configure(&settings).await?;
         }
         let compaction = if let Some(pool) = history_sqlite_pool.as_ref() {
@@ -629,6 +643,7 @@ impl Gateway {
             Arc::clone(&storage),
             config.product_update_download_supported,
             config.update_source_url.clone(),
+            config.system_proxy_source,
         )?);
         let vendor_plugins = crate::plugin::manager::VendorPlugins::open(
             storage.vendor_plugins().clone(),
@@ -653,18 +668,36 @@ impl Gateway {
             crate::plugin::marketplace::client::MarketClient::new(
                 Arc::clone(&storage),
                 config.update_source_url.clone(),
+                config.system_proxy_source,
             )
         };
         #[cfg(not(feature = "test-support"))]
         let marketplace_client = crate::plugin::marketplace::client::MarketClient::new(
             Arc::clone(&storage),
             config.update_source_url.clone(),
+            config.system_proxy_source,
         );
         let marketplace = Arc::new(crate::plugin::marketplace::PluginMarketplace::new(
             Arc::new(storage.vendor_plugins().clone()),
             marketplace_client,
         ));
-        if let Err(error) = marketplace.initialize_official().await {
+        let official_include_prerelease = match update_service.current_channel().await {
+            Ok(channel) => channel == admin::updates::UpdateChannel::Beta,
+            Err(error) => {
+                tracing::warn!(
+                    error = ?error,
+                    "failed to load product update channel for official plugin source"
+                );
+                admin::updates::UpdateChannel::default_for_version(
+                    &semver::Version::parse(env!("CARGO_PKG_VERSION"))
+                        .expect("package version must be valid semver"),
+                ) == admin::updates::UpdateChannel::Beta
+            }
+        };
+        if let Err(error) = marketplace
+            .initialize_official(official_include_prerelease)
+            .await
+        {
             tracing::warn!(error = ?error, "plugin marketplace official source initialization failed");
         }
         let catalog_base_url = config.catalog_base_url.clone();
@@ -951,11 +984,10 @@ impl Gateway {
                     };
 
                     if current > known_epoch {
-                        known_epoch = current;
                         // Provider Model prices change inside the same epoch
                         // bump: drop the shared pricing cache as soon as a new
                         // epoch is seen, so a failed route reload cannot leave
-                        // stale prices behind once `known_epoch` advanced.
+                        // stale prices behind.
                         gw_poll.route_policy_state.clear_pricing();
                         let reload = tokio::select! {
                             _ = cancellation.cancelled() => return,
@@ -966,6 +998,7 @@ impl Gateway {
                                 let custom_currency =
                                     gw_poll.storage.money().custom_currency().await?;
                                 gw_poll.apply_custom_currency(custom_currency);
+                                let _ = gw_poll.load_retention_window().await?;
                                 gw_poll
                                     .model_cache
                                     .write()
@@ -974,9 +1007,13 @@ impl Gateway {
                                     .await?;
                                 gw_poll.rpm_admission.configure(config);
                                 if let Some(keys) = gw_poll.storage.api_keys() {
-                                    for key in keys.list().await? {
+                                    let listed = keys.list().await?;
+                                    let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
+                                    for key in listed {
                                         gw_poll.principal_admission.set_limit(&key.id, key.rpm_limit);
+                                        active_ids.insert(key.id);
                                     }
+                                    gw_poll.principal_admission.retain_principals(&active_ids);
                                 }
                                 Ok::<(), anyhow::Error>(())
                             } => result,
@@ -984,6 +1021,7 @@ impl Gateway {
                         if let Err(error) = reload {
                             tracing::warn!("config epoch reload failed: {error}");
                         } else {
+                            known_epoch = current;
                             tracing::debug!("model_cache reloaded (epoch={current})");
                         }
                     }
@@ -1202,72 +1240,15 @@ impl Gateway {
 
     pub(crate) async fn vendor_proxy_snapshot(
         &self,
-        use_proxy: bool,
-    ) -> anyhow::Result<EffectiveVendorProxy> {
-        if !use_proxy {
-            return Ok(EffectiveVendorProxy::Direct);
-        }
-        let config =
-            crate::outbound_proxy::OutboundProxySettings::load(self.storage.settings()).await?;
-        config.validate()?;
-        anyhow::ensure!(!config.url.trim().is_empty(), "outbound proxy URL is empty");
-        Ok(EffectiveVendorProxy::Explicit {
-            proxy_url: config.url,
-            bypass: config.bypass,
-            force_http1: config.force_http1,
-        })
-    }
-}
-
-pub(crate) enum EffectiveVendorProxy {
-    Direct,
-    Explicit {
-        proxy_url: String,
-        bypass: String,
-        force_http1: bool,
-    },
-}
-
-impl EffectiveVendorProxy {
-    pub(crate) fn web_access_mode(&self) -> stravia_web_access::OutboundProxyMode {
-        match self {
-            Self::Direct => stravia_web_access::OutboundProxyMode::Direct,
-            Self::Explicit {
-                proxy_url, bypass, ..
-            } => stravia_web_access::OutboundProxyMode::Explicit {
-                url: proxy_url.clone(),
-                bypass: bypass.clone(),
-            },
-        }
-    }
-
-    pub(crate) fn into_settings(self) -> crate::outbound_proxy::OutboundProxySettings {
-        match self {
-            Self::Direct => crate::outbound_proxy::OutboundProxySettings::default(),
-            Self::Explicit {
-                proxy_url,
-                bypass,
-                force_http1,
-            } => crate::outbound_proxy::OutboundProxySettings {
-                url: proxy_url,
-                bypass,
-                force_http1,
-            },
-        }
-    }
-
-    pub(crate) fn reuse_identity(&self) -> anyhow::Result<String> {
-        let encoded = match self {
-            Self::Direct => serde_json::to_vec(&"direct")?,
-            Self::Explicit {
-                proxy_url,
-                bypass,
-                force_http1,
-            } => serde_json::to_vec(&("explicit", proxy_url, bypass, force_http1))?,
-        };
-        Ok(stravia_runtime_contract::protocol::ir::canonical::hash_hex(
-            &stravia_runtime_contract::protocol::ir::canonical::hash_bytes(&encoded),
-        ))
+        proxy_mode: &str,
+    ) -> anyhow::Result<crate::outbound_proxy::ResolvedOutboundProxy> {
+        let selection = crate::outbound_proxy::ProxySelection::parse(proxy_mode)?;
+        crate::outbound_proxy::ResolvedOutboundProxy::resolve_from_store(
+            &selection,
+            self.storage.settings(),
+            self.config.system_proxy_source,
+        )
+        .await
     }
 }
 
@@ -1295,8 +1276,10 @@ mod tests {
     async fn installation_identity_survives_concurrent_initialization_and_restart()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("identity.sqlite");
+        crate::test_support::seed_sqlite_file_latest(&db_path).await?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("identity.sqlite"))
+            .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
@@ -1304,7 +1287,6 @@ mod tests {
             .max_connections(4)
             .connect_with(options.clone())
             .await?;
-        migrations::migrate_sqlite(&pool, None).await?;
         let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
         let first_dir = tempfile::tempdir()?;
         let second_dir = tempfile::tempdir()?;
@@ -1377,7 +1359,7 @@ mod tests {
 
     fn vendor_request(
         gateway: &Gateway,
-        proxy: EffectiveVendorProxy,
+        proxy: crate::outbound_proxy::ResolvedOutboundProxy,
         http1: bool,
         url: &str,
     ) -> anyhow::Result<Arc<dyn stravia_vendor_runtime::HostHttpResponse>> {
@@ -1396,7 +1378,7 @@ mod tests {
                 shapes: Arc::clone(&gateway.vendor_shapes),
                 resolver: Arc::clone(&gateway.vendor_resolver),
             },
-            proxy.into_settings(),
+            proxy,
             NetworkPolicy::compile([NetworkOrigin::Exact(origin)])?,
             operation,
             stravia_runtime_contract::CancellationToken::new(),
@@ -1415,7 +1397,7 @@ mod tests {
 
     async fn vendor_text(
         gateway: &Gateway,
-        proxy: EffectiveVendorProxy,
+        proxy: crate::outbound_proxy::ResolvedOutboundProxy,
         http1: bool,
         url: &str,
     ) -> anyhow::Result<String> {
@@ -1512,42 +1494,45 @@ mod tests {
         )
         .await?;
         let result = async {
+            use crate::outbound_proxy::{
+                OutboundProxyEntry, OutboundProxySettings, ResolvedOutboundProxy,
+            };
             for http1 in [false, true] {
                 assert_eq!(
-                    vendor_text(&gateway, EffectiveVendorProxy::Direct, http1, &origin).await?,
+                    vendor_text(&gateway, ResolvedOutboundProxy::Direct, http1, &origin).await?,
                     "direct origin"
                 );
-                let selected = EffectiveVendorProxy::Explicit {
-                            proxy_url: explicit.clone(),
-                            bypass: String::new(),
-                            force_http1: http1,
-                        };
+                let selected = ResolvedOutboundProxy::Explicit {
+                    url: explicit.clone(),
+                    force_http1: http1,
+                };
                 assert_eq!(
                     vendor_text(&gateway, selected, http1, &origin).await?,
                     "explicit proxy"
                 );
-                let bypassed = EffectiveVendorProxy::Explicit {
-                    proxy_url: explicit.clone(), bypass: " NONMATCH.INVALID 127.0.0.1\tOTHER.INVALID; ".into(), force_http1: http1,
-                };
-                assert_eq!(vendor_text(&gateway, bypassed, http1, &origin).await?, "direct origin");
-                let switched = EffectiveVendorProxy::Explicit {
-                    proxy_url: explicit.clone(), bypass: String::new(), force_http1: http1,
-                };
-                assert_eq!(vendor_text(&gateway, switched, http1, &origin).await?, "explicit proxy");
+                let system = ResolvedOutboundProxy::System(crate::config::SystemProxySource::Environment);
+                assert_eq!(
+                    vendor_text(&gateway, system, http1, &origin).await?,
+                    "ambient proxy"
+                );
             }
             let admin = gateway.admin();
-            let saved = serde_json::to_string(&crate::outbound_proxy::OutboundProxySettings {
-                url: explicit.clone(), bypass: "127.0.0.1".into(), force_http1: false,
+            let saved = serde_json::to_string(&OutboundProxySettings {
+                proxies: vec![OutboundProxyEntry {
+                    id: "p1".into(),
+                    name: "Explicit".into(),
+                    url: explicit.clone(),
+                }],
             })?;
             admin.set_setting(crate::outbound_proxy::SETTINGS_KEY, &saved).await?;
-            let invalid = serde_json::json!({"url":"ftp://user:secret@127.0.0.1:1","bypass":"","force_http1":true}).to_string();
+            let invalid = serde_json::json!({"proxies":[{"id":"bad","name":"Bad","url":"ftp://user:secret@127.0.0.1:1"}]}).to_string();
             let error = admin.set_setting(crate::outbound_proxy::SETTINGS_KEY, &invalid).await.unwrap_err();
             assert!(!error.to_string().contains("secret"));
             assert_eq!(admin.get_setting(crate::outbound_proxy::SETTINGS_KEY).await?, Some(saved));
-            assert_eq!(vendor_text(&gateway, gateway.vendor_proxy_snapshot(true).await?, false, &origin).await?, "direct origin");
-            admin.set_setting(crate::outbound_proxy::SETTINGS_KEY, r#"{"url":"","bypass":"","force_http1":false}"#).await?;
-            assert!(gateway.vendor_proxy_snapshot(true).await.is_err());
-            assert_eq!(vendor_text(&gateway, gateway.vendor_proxy_snapshot(false).await?, false, &origin).await?, "direct origin");
+            assert_eq!(vendor_text(&gateway, gateway.vendor_proxy_snapshot("p1").await?, false, &origin).await?, "explicit proxy");
+            assert_eq!(vendor_text(&gateway, gateway.vendor_proxy_snapshot("system").await?, false, &origin).await?, "ambient proxy");
+            assert_eq!(vendor_text(&gateway, gateway.vendor_proxy_snapshot("none").await?, false, &origin).await?, "direct origin");
+            assert!(gateway.vendor_proxy_snapshot("missing").await.is_err());
             anyhow::Ok(())
         }
         .await;
@@ -1594,13 +1579,12 @@ mod tests {
                     let origin = format!("http://{}", listener.local_addr()?);
                     let server = tokio::spawn(async move { axum::serve(listener, app).await });
                     let proxy = if proxied {
-                        EffectiveVendorProxy::Explicit {
-                            proxy_url: origin.clone(),
-                            bypass: String::new(),
+                        crate::outbound_proxy::ResolvedOutboundProxy::Explicit {
+                            url: origin.clone(),
                             force_http1: http1,
                         }
                     } else {
-                        EffectiveVendorProxy::Direct
+                        crate::outbound_proxy::ResolvedOutboundProxy::Direct
                     };
                     let request_url = if proxied {
                         "http://127.0.0.1:9/stream"
@@ -1709,8 +1693,11 @@ mod tests {
                 vec![(
                     crate::outbound_proxy::SETTINGS_KEY.into(),
                     serde_json::to_string(&crate::outbound_proxy::OutboundProxySettings {
-                        url: proxy_url,
-                        ..Default::default()
+                        proxies: vec![crate::outbound_proxy::OutboundProxyEntry {
+                            id: "p1".into(),
+                            name: "Reuse Proxy".into(),
+                            url: proxy_url,
+                        }],
                     })?,
                 )],
             )),
@@ -1718,7 +1705,7 @@ mod tests {
         .await?;
         let result = async {
             for _ in 0..2 {
-                let proxy = gateway.vendor_proxy_snapshot(true).await?;
+                let proxy = gateway.vendor_proxy_snapshot("p1").await?;
                 let body = vendor_text(&gateway, proxy, false, "http://127.0.0.1:9/vendor").await?;
                 assert_eq!(body, "proxy response");
             }

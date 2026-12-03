@@ -25,7 +25,7 @@ test('configured Chat offers a composer before the first request', async ({ page
 
   const main = page.getByRole('main')
   await expect(main.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
-  await expect(main.getByRole('button', { name: 'API Key', exact: true })).toContainText('Client key')
+  await expect(main.getByRole('combobox', { name: 'API Key', exact: true })).toContainText('Client key')
 })
 
 test('Chat does not treat a failed configuration fetch as an empty instance', async ({ page }) => {
@@ -133,6 +133,7 @@ for (const routePath of ['/stats']) {
     await expect(chart.getByText('tok/s', { exact: true })).toBeVisible()
     expect(await firstToken.evaluate((el) => getComputedStyle(el).strokeDasharray)).toBe('none')
     expect(await tps.evaluate((el) => getComputedStyle(el).strokeDasharray)).not.toBe('none')
+    await waitForSettledLatencyCurves(chart)
     const baseline = await axisGeometry(chart)
     expect(baseline.leftTicks[0]).toBe(0)
     expect(baseline.rightTicks[0]).toBe(0)
@@ -164,6 +165,7 @@ for (const routePath of ['/stats']) {
     await expect
       .poll(async () => (await axisGeometry(chart)).rightTicks.at(-1))
       .toBeGreaterThan(baseline.rightTicks.at(-1)! * 50)
+    await waitForSettledLatencyCurves(chart)
     const tpsScaled = await axisGeometry(chart)
     expect(tpsScaled.leftTicks).toEqual(baseline.leftTicks)
     expect(tpsScaled.firstTokenPath).toBe(baseline.firstTokenPath)
@@ -174,6 +176,7 @@ for (const routePath of ['/stats']) {
     await expect
       .poll(async () => (await axisGeometry(chart)).leftTicks.at(-1))
       .toBeGreaterThan(baseline.leftTicks.at(-1)! * 500)
+    await waitForSettledLatencyCurves(chart)
     const bothScaled = await axisGeometry(chart)
     expect(bothScaled.rightTicks).toEqual(tpsScaled.rightTicks)
     expect(bothScaled.tpsPath).toBe(tpsScaled.tpsPath)
@@ -213,6 +216,7 @@ for (const routePath of ['/stats']) {
     const section = page.locator('section').filter({ has: chart })
     await expect(section.getByText('—', { exact: true })).toBeVisible()
     await expect(section.getByText('0 tok/s', { exact: true })).toBeVisible()
+    await waitForSettledLatencyCurves(chart)
     const first = await curvePoints(chart.getByLabel('Time to first token', { exact: true }))
     const speed = await curvePoints(chart.getByLabel('TPS', { exact: true }))
     const pitch = (first.at(-1)!.x - first[0].x) / 9
@@ -346,7 +350,7 @@ test.describe('touch metric explanations', () => {
       await latency.getByRole('button', { name: 'About latency and speed' }).tap()
       const explanation = page.getByRole('tooltip')
       await expect(explanation).toBeVisible()
-      await expect(explanation).toContainText('Thinking')
+      await expect(explanation).toContainText(/thinking/i)
       await expect(explanation).toContainText('TPS')
       await latency.getByRole('heading').tap()
       await expect(explanation).toHaveCount(0)
@@ -509,7 +513,7 @@ for (const locale of ['en-US', 'zh-CN']) {
           await trigger.focus()
           await expect(page.getByRole('tooltip')).toBeVisible()
           const text = await page.getByRole('tooltip').innerText()
-          expect(text).toContain('Thinking')
+          expect(text).toMatch(/thinking|思考/i)
           expect(text).toContain('TPS')
           expect(text).toMatch(/首字|first.token/i)
           const tooltipBounds = await page.getByRole('tooltip').boundingBox()
@@ -779,6 +783,7 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
             expires_at: null,
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
+            allow_all_models: true,
             model_ids: [],
           },
         ],
@@ -851,6 +856,29 @@ async function curvePoints(curve: Locator): Promise<Array<{ x: number; y: number
       const point = path.getPointAtLength((length * i) / 2000)
       return { x: point.x, y: point.y }
     })
+  })
+}
+
+async function waitForSettledLatencyCurves(chart: Locator) {
+  // 延迟与速度折线在挂载或重载后会执行 300ms 补间；等两条路径连续数帧不再变化后再采样坐标与 path 字符串。
+  await chart.evaluate((element) => {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const snapshot = () => {
+      const first = element.querySelector('[aria-label="Time to first token"]')?.getAttribute('d') ?? ''
+      const tps = element.querySelector('[aria-label="TPS"]')?.getAttribute('d') ?? ''
+      return first && tps ? `${first}|${tps}` : ''
+    }
+    let last = ''
+    let steadyFrames = 0
+    const sample = () => {
+      const current = snapshot()
+      steadyFrames = current && current === last ? steadyFrames + 1 : 0
+      last = current
+      if (steadyFrames >= 3) resolve()
+      else requestAnimationFrame(sample)
+    }
+    requestAnimationFrame(sample)
+    return promise
   })
 }
 
@@ -961,6 +989,7 @@ async function stubConnectableConfiguration(page: Page): Promise<void> {
             expires_at: null,
             created_at: '2026-01-01T00:00:00Z',
             updated_at: '2026-01-01T00:00:00Z',
+            allow_all_models: false,
             model_ids: ['gpt-5'],
           },
         ],

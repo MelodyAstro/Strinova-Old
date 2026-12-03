@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent toolchain bootstrap for unified GitHub Actions & Forgejo Actions Linux runners (x86_64 and aarch64).
 # - No-ops quickly inside the prebuilt .github/docker/ci.Dockerfile image or after toolchain cache restore.
-# - Supports persistent host cache volume (/ci-cache) AND standard actions/cache fallback.
+# - Uses standard actions/cache paths under $HOME.
 # - Installs only the apt packages and toolchains requested by NEED_* flags.
 set -euo pipefail
 
@@ -30,9 +30,10 @@ UV_VERSION="${UV_VERSION:-0.11.28}"
 CARGO_XWIN_VERSION="${CARGO_XWIN_VERSION:-0.22.0}"
 PATCH_CRATE_VERSION="${PATCH_CRATE_VERSION:-0.1.13}"
 SCCACHE_VERSION="${SCCACHE_VERSION:-0.10.0}"
-CI_CACHE_DIR="${CI_CACHE_DIR:-/ci-cache}"
+CARGO_NEXTEST_VERSION="${CARGO_NEXTEST_VERSION:-0.9.152}"
 
 NEED_RUST="${NEED_RUST:-1}"
+NEED_NEXTEST="${NEED_NEXTEST:-0}"
 NEED_BUN="${NEED_BUN:-1}"
 NEED_TASK="${NEED_TASK:-1}"
 NEED_UV="${NEED_UV:-0}"
@@ -40,6 +41,7 @@ NEED_MINISIGN="${NEED_MINISIGN:-0}"
 NEED_XWIN="${NEED_XWIN:-0}"
 NEED_LINUX_DESKTOP="${NEED_LINUX_DESKTOP:-0}"
 NEED_LINUX_ARM64="${NEED_LINUX_ARM64:-0}"
+NEED_LINUX_ARM64_DESKTOP="${NEED_LINUX_ARM64_DESKTOP:-0}"
 NEED_WINE="${NEED_WINE:-0}"
 NEED_MACOS_CROSS="${NEED_MACOS_CROSS:-0}"
 RUST_TARGETS="${RUST_TARGETS:-wasm32-wasip2}"
@@ -51,50 +53,16 @@ MACOS_SDK_URL="${MACOS_SDK_URL:-https://github.com/joseluisq/macosx-sdks/release
 MACOS_SDK_SHA256="${MACOS_SDK_SHA256:-c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd}"
 APPLE_CODESIGN_VERSION="${APPLE_CODESIGN_VERSION:-0.29.0}"
 
-HOST_CACHE="false"
-if [[ -d "${CI_CACHE_DIR}" && -w "${CI_CACHE_DIR}" ]]; then
-  HOST_CACHE="true"
-  mkdir -p \
-    "${CI_CACHE_DIR}/cargo" \
-    "${CI_CACHE_DIR}/rustup" \
-    "${CI_CACHE_DIR}/sccache" \
-    "${CI_CACHE_DIR}/xwin" \
-    "${CI_CACHE_DIR}/bun-install" \
-    "${CI_CACHE_DIR}/bun" \
-    "${CI_CACHE_DIR}/bin" \
-    "${CI_CACHE_DIR}/uv" \
-    "${CI_CACHE_DIR}/eslint" \
-    "${CI_CACHE_DIR}/playwright"
-  export CARGO_HOME="${CI_CACHE_DIR}/cargo"
-  export RUSTUP_HOME="${CI_CACHE_DIR}/rustup"
-  export SCCACHE_DIR="${CI_CACHE_DIR}/sccache"
-  export XWIN_CACHE_DIR="${CI_CACHE_DIR}/xwin"
-  export BUN_INSTALL="${CI_CACHE_DIR}/bun-install"
-  export BUN_INSTALL_CACHE_DIR="${CI_CACHE_DIR}/bun"
-  export LOCAL_BIN="${CI_CACHE_DIR}/bin"
-  export UV_CACHE_DIR="${CI_CACHE_DIR}/uv"
-  export ESLINT_CACHE_DIR="${CI_CACHE_DIR}/eslint"
-  export PLAYWRIGHT_BROWSERS_PATH="${CI_CACHE_DIR}/playwright"
-  if [[ ! -x "${OSXCROSS_ROOT}/target/bin/oa64-clang" ]]; then
-    OSXCROSS_ROOT="${CI_CACHE_DIR}/osxcross"
-  fi
-  echo "Using persistent host cache volume at ${CI_CACHE_DIR}"
-else
-  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-  export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
-  export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}"
-  export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
-  export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$HOME/.bun/install/cache}"
-  export LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
-  export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
-  export ESLINT_CACHE_DIR="${ESLINT_CACHE_DIR:-$HOME/.cache/eslint}"
-  mkdir -p "${LOCAL_BIN}" "${ESLINT_CACHE_DIR}"
-fi
-
-if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-  echo "host_cache=${HOST_CACHE}" >> "$GITHUB_OUTPUT"
-fi
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
+export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}"
+export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$HOME/.bun/install/cache}"
+export LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+export ESLINT_CACHE_DIR="${ESLINT_CACHE_DIR:-$HOME/.cache/eslint}"
+mkdir -p "${LOCAL_BIN}" "${ESLINT_CACHE_DIR}"
 
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
@@ -112,7 +80,7 @@ add_pkg_if_missing() {
 }
 
 if command -v apt-get >/dev/null 2>&1; then
-  for pkg in ca-certificates curl git python3; do
+  for pkg in ca-certificates curl git python3 zstd; do
     add_pkg_if_missing "$pkg"
   done
   if [[ "$NEED_RUST" == "1" ]]; then
@@ -135,6 +103,37 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
   if [[ "$NEED_LINUX_ARM64" == "1" ]]; then
     for pkg in gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross; do
+      add_pkg_if_missing "$pkg"
+    done
+  fi
+  if [[ "$NEED_LINUX_ARM64_DESKTOP" == "1" && "$HOST_ARCH" == "x86_64" ]]; then
+    if ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx "arm64"; then
+      $SUDO dpkg --add-architecture arm64
+    fi
+    if [[ ! -f /etc/apt/sources.list.d/ubuntu-arm64-ports.sources ]]; then
+      ubuntu_codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+      if grep -Rq "mirrors.tuna.tsinghua.edu.cn" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+        arm64_ports_uri="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/"
+      else
+        arm64_ports_uri="http://ports.ubuntu.com/ubuntu-ports/"
+      fi
+      # Pin existing x86_64 Ubuntu sources to amd64 so `apt-get update` does not 404 on arm64 indices.
+      if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]] && ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
+        $SUDO sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+      fi
+      if [[ -f /etc/apt/sources.list ]]; then
+        $SUDO sed -Ei 's|^deb (http[^ ]+)|deb [arch=amd64] \1|g' /etc/apt/sources.list
+      fi
+      $SUDO tee /etc/apt/sources.list.d/ubuntu-arm64-ports.sources >/dev/null <<EOF
+Types: deb
+URIs: ${arm64_ports_uri}
+Suites: ${ubuntu_codename} ${ubuntu_codename}-updates ${ubuntu_codename}-security
+Components: main universe restricted multiverse
+Architectures: arm64
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+    fi
+    for pkg in libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64 libssl-dev:arm64 patchelf xdg-utils file; do
       add_pkg_if_missing "$pkg"
     done
   fi
@@ -191,6 +190,11 @@ if [[ "$NEED_RUST" == "1" ]]; then
   fi
   if [[ "$NEED_XWIN" == "1" ]] && ! command -v cargo-xwin >/dev/null 2>&1; then
     cargo install --locked --version "${CARGO_XWIN_VERSION}" cargo-xwin
+  fi
+  if [[ "$NEED_NEXTEST" == "1" ]] && ! command -v cargo-nextest >/dev/null 2>&1; then
+    mkdir -p "${LOCAL_BIN}"
+    curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${CARGO_NEXTEST_VERSION}/cargo-nextest-${CARGO_NEXTEST_VERSION}-${SCCACHE_TRIPLE}.tar.gz" \
+      | tar -xz -C "${LOCAL_BIN}" cargo-nextest
   fi
   if [[ "$NEED_MACOS_CROSS" == "1" ]] && ! command -v rcodesign >/dev/null 2>&1; then
     mkdir -p "${LOCAL_BIN}"
@@ -273,6 +277,28 @@ if [[ "$NEED_UV" == "1" ]]; then
   fi
 fi
 
+SCCACHE_REMOTE="false"
+if [[ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" \
+  || -n "${SCCACHE_ENDPOINT:-}" \
+  || -n "${SCCACHE_BUCKET:-}" \
+  || -n "${SCCACHE_REDIS:-}" \
+  || -n "${SCCACHE_REDIS_ENDPOINT:-}" \
+  || -n "${SCCACHE_GCS_BUCKET:-}" \
+  || -n "${SCCACHE_AZURE_CONNECTION_STRING:-}" \
+  || "${SCCACHE_GHA_ENABLED:-}" == "true" ]]; then
+  SCCACHE_REMOTE="true"
+fi
+
+XWIN_PREBUILT="false"
+if [[ -d "${XWIN_CACHE_DIR}/xwin/crt" || -d "${XWIN_CACHE_DIR}/xwin/splat/crt" ]]; then
+  XWIN_PREBUILT="true"
+fi
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "sccache_remote=${SCCACHE_REMOTE}" >> "$GITHUB_OUTPUT"
+  echo "xwin_prebuilt=${XWIN_PREBUILT}" >> "$GITHUB_OUTPUT"
+fi
+
 if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "${CARGO_HOME}/bin" "${BUN_INSTALL}/bin" "${LOCAL_BIN}" >> "$GITHUB_PATH"
 fi
@@ -281,11 +307,10 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   cat <<EOF >> "$GITHUB_ENV"
 CARGO_HOME=${CARGO_HOME}
 RUSTUP_HOME=${RUSTUP_HOME}
-SCCACHE_DIR=${SCCACHE_DIR}
-SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-20G}
 SCCACHE_IDLE_TIMEOUT=${SCCACHE_IDLE_TIMEOUT:-3600}
 CARGO_INCREMENTAL=0
 CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
+CARGO_PROFILE_DEV_CODEGEN_UNITS=${CARGO_PROFILE_DEV_CODEGEN_UNITS:-64}
 XWIN_CACHE_DIR=${XWIN_CACHE_DIR}
 BUN_INSTALL=${BUN_INSTALL}
 BUN_INSTALL_CACHE_DIR=${BUN_INSTALL_CACHE_DIR}
@@ -293,6 +318,12 @@ LOCAL_BIN=${LOCAL_BIN}
 UV_CACHE_DIR=${UV_CACHE_DIR}
 ESLINT_CACHE_DIR=${ESLINT_CACHE_DIR}
 EOF
+  if [[ "${SCCACHE_REMOTE}" != "true" ]]; then
+    cat <<EOF >> "$GITHUB_ENV"
+SCCACHE_DIR=${SCCACHE_DIR}
+SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-5G}
+EOF
+  fi
   if [[ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then
     echo "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH}" >> "$GITHUB_ENV"
   fi

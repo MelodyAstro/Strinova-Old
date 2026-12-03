@@ -48,6 +48,7 @@ pub struct ApiKeyAccessRecord {
     pub spend_limit_nanos: Option<i64>,
     pub transparent_injection_enabled: bool,
     pub transparent_injections: TransparentInjectionSet,
+    pub allow_all_models: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -475,8 +476,9 @@ pub trait ProviderModelStore: Send + Sync {
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Vec<ProviderModelRecord>>;
-    /// 每个 Provider 的 Provider Model 总数与可用数；没有清单的 Provider 不在结果中。
-    /// 可用性规则与 [`ProviderModelRecord::effective_available`] 同源，且不读取 `metadata_json`。
+    /// 每个 Provider 的 Provider Model 总数、可用数与可用模型声明的路由用途；没有清单的 Provider 不在结果中。
+    /// 可用性与用途判定分别与 [`ProviderModelRecord::effective_available`] 和
+    /// [`crate::provider_models::ProviderModelMetadata::supports_route_purpose`] 同源。
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>>;
     async fn get(
         &self,
@@ -575,6 +577,17 @@ pub trait SettingsStore: Send + Sync {
     async fn set(&self, key: &str, value: &str) -> anyhow::Result<()>;
     /// Atomically preserve an existing setting or insert and return the supplied value.
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String>;
+    /// Atomically increment an unsigned integer setting and return the new value.
+    async fn increment_u64(&self, key: &str) -> anyhow::Result<u64> {
+        let current = self
+            .get(key)
+            .await?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = current + 1;
+        self.set(key, &next.to_string()).await?;
+        Ok(next)
+    }
 }
 
 /// Durable cumulative spend for one API Key. A missing row is zero.
@@ -712,9 +725,10 @@ pub trait ApiKeyStore: Send + Sync {
 pub trait AuthAccessStore: Send + Sync {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
-    /// An existing API key without model bindings has unrestricted model access.
+    /// Returns whether the API key is authorized to access `model_id` (either
+    /// via `allow_all_models` or an explicit `api_key_models` binding).
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool>;
-    /// An empty list represents unrestricted access, not an empty allowlist.
+    /// Returns the model IDs explicitly bound to the API key.
     async fn list_bound_model_ids(&self, api_key_id: &str) -> anyhow::Result<Vec<String>>;
 }
 
@@ -875,6 +889,11 @@ pub struct PromptAdmission {
 pub trait PromptAdmissionStore: Send + Sync {
     fn memory_history_lock(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
         None
+    }
+    /// True when backed by the same SQLite/PostgreSQL database as `PluginStore`,
+    /// allowing admission insertion to share the atomic-lineage fork transaction.
+    fn shares_sql_database(&self) -> bool {
+        false
     }
     async fn history_epoch(&self) -> anyhow::Result<i64>;
     async fn insert_at_epoch(

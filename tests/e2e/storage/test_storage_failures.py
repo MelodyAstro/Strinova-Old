@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -99,22 +100,31 @@ def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, cont
             command = [binary]
             native_root = tempfile.TemporaryDirectory(prefix='stravia-desktop-e2e-storage-')
             run_root = Path(native_root.name)
+            platform_env = {}
+            if sys.platform == 'linux':
+                for key, name in (
+                    ('XDG_DATA_HOME', 'xdg-data'),
+                    ('XDG_CONFIG_HOME', 'xdg-config'),
+                    ('XDG_CACHE_HOME', 'xdg-cache'),
+                ):
+                    directory = run_root / name
+                    directory.mkdir(parents=True, exist_ok=True)
+                    platform_env[key] = str(directory)
             # Native readiness uses the existing private storage-test bootstrap.
             # Negative controls never arm this default fault; storage failure cases
             # override these values with their explicit isolated arm file.
             controls = {'STRAVIA_TEST_STORAGE_FAULT': 'observation',
                         'STRAVIA_TEST_STORAGE_FAULT_KIND': 'io-full',
                         'STRAVIA_TEST_STORAGE_FAULT_ARM_FILE': str(run_root / 'never-arm-storage-fault'),
+                        **platform_env,
                         **controls, 'STRAVIA_DESKTOP_E2E_RUN_ROOT': str(run_root)}
         else:
-            port = find_free_port()
-            base = f'http://127.0.0.1:{port}'
             catalog = ThreadingHTTPServer(('127.0.0.1', 0), Catalog)
             catalog.arrivals = []
             catalog_thread = threading.Thread(target=catalog.serve_forever, daemon=True)
             catalog_thread.start()
             command = [str(stravia_binary), '--data-dir', str(tmp_path / 'data'),
-                       '--host', '127.0.0.1', '--port', str(port),
+                       '--host', '127.0.0.1', '--port', '0',
                        '--test-catalog-base-url', f'http://127.0.0.1:{catalog.server_port}',
                        ] + storage_runtime['server_args'](backend)
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -126,8 +136,22 @@ def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, cont
             base = f"http://127.0.0.1:{state['port']}"
             auth = {'Authorization': f"Bearer {state['session']['access_token']}"}
         else:
+            setup_token = wait_for_setup_token(log.lines, process, timeout=SERVER_STARTUP_TIMEOUT)
+            address = next(
+                (
+                    match.group(1)
+                    for line in log.lines
+                    if (match := re.search(
+                        r'Stravia startup listener opened .*?(127\.0\.0\.1:\d+)',
+                        line,
+                    ))
+                ),
+                None,
+            )
+            assert address is not None, 'server did not report its bound listener address'
+            base = f'http://{address}'
             wait_until_ready(base + '/api/v1/auth/state')
-            session = initialize_server(base, wait_for_setup_token(log.lines, process), database)
+            session = initialize_server(base, setup_token, database)
             auth = session.auth_headers()
         yield {'admin': base, 'proxy': base, 'auth': auth}, process, log
     finally:

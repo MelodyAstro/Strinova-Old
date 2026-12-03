@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::canonical;
 
@@ -10,11 +9,11 @@ fn same_item_positions(left: &[AiItem], right: &[AiItem]) -> bool {
         })
 }
 
-fn controls_digest(request: &AiRequest) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"stravia-prompt-admission-controls-v1\0");
-    hash.update(canonical::history_request_controls_hash(request));
-    canonical::hash_hex(&hash.finalize().into())
+fn controls_digest_from_hash(controls_hash: &[u8; 32]) -> String {
+    canonical::hash_hex(&crate::content_store::sha256_slices(&[
+        b"stravia-prompt-admission-controls-v1\0",
+        controls_hash,
+    ]))
 }
 
 fn is_user_prompt(item: &AiItem) -> bool {
@@ -86,17 +85,47 @@ fn count_user_turns(items: &[AiItem]) -> anyhow::Result<i64> {
 
 type HistoryProof = (i64, String, Vec<(i64, String)>);
 
+struct SeededHistoryProof {
+    count: i64,
+    hash: [u8; 32],
+    units_total: usize,
+    digest: String,
+    prefixes: Vec<(i64, String)>,
+}
+
 // One fold per item, with only temporary prefix digests, never retained text or
 // a cumulative per-admission vector. Prefixes end at client item boundaries.
 fn history_proof<'a>(
     items: impl IntoIterator<Item = &'a AiItem>,
     collect_prefixes: bool,
 ) -> anyhow::Result<HistoryProof> {
-    let mut hash = canonical::history_context_hash(&[]);
-    let mut count = 0i64;
-    let mut prefixes = Vec::new();
+    let proof = history_proof_from_seed(
+        canonical::history_context_hash(&[]),
+        0,
+        Vec::new(),
+        items,
+        collect_prefixes,
+    )?;
+    Ok((proof.count, proof.digest, proof.prefixes))
+}
+
+fn history_proof_from_seed<'a>(
+    mut hash: [u8; 32],
+    mut units_total: usize,
+    mut prefixes: Vec<(i64, String)>,
+    items: impl IntoIterator<Item = &'a AiItem>,
+    collect_prefixes: bool,
+) -> anyhow::Result<SeededHistoryProof> {
+    let mut count =
+        i64::try_from(units_total).map_err(|_| anyhow::anyhow!("history unit count overflow"))?;
+    if !collect_prefixes {
+        prefixes.clear();
+    }
     for item in items {
         let (next, units) = canonical::append_history_context_hash_with_count(&hash, item);
+        units_total = units_total
+            .checked_add(units)
+            .ok_or_else(|| anyhow::anyhow!("history unit count overflow"))?;
         count = count
             .checked_add(i64::try_from(units)?)
             .ok_or_else(|| anyhow::anyhow!("history unit count overflow"))?;
@@ -105,7 +134,13 @@ fn history_proof<'a>(
             prefixes.push((count, canonical::hash_hex(&hash)));
         }
     }
-    Ok((count, canonical::hash_hex(&hash), prefixes))
+    Ok(SeededHistoryProof {
+        count,
+        hash,
+        units_total,
+        digest: canonical::hash_hex(&hash),
+        prefixes,
+    })
 }
 
 fn metadata_from_admission(entry: &crate::storage::PromptAdmission) -> Option<UserPromptMetadata> {
@@ -196,7 +231,12 @@ impl GenerationChainWrite {
         };
         let history_epoch = store.history_epoch().await?;
         let principal = self.principal.continuation_key();
-        let controls = controls_digest(&self.admission_input);
+        let discovery_cache = self.discovery_hash_cache.take();
+        let controls_hash = discovery_cache
+            .as_ref()
+            .map(|cache| cache.controls_hash)
+            .unwrap_or_else(|| canonical::history_request_controls_hash(&self.admission_input));
+        let controls = controls_digest_from_hash(&controls_hash);
         let explicit = self
             .admission_input
             .parameters
@@ -214,10 +254,35 @@ impl GenerationChainWrite {
                 false,
             )?
         } else {
-            history_proof(
-                self.admission_input.items.iter(),
-                self.parent.parent_id.is_none(),
-            )?
+            let collect_prefixes = self.parent.parent_id.is_none();
+            let proof = match discovery_cache {
+                Some(cache) if cache.hashed_items <= self.admission_input.items.len() => {
+                    history_proof_from_seed(
+                        cache.tail_hash,
+                        cache.tail_units,
+                        if collect_prefixes {
+                            cache.prefixes
+                        } else {
+                            Vec::new()
+                        },
+                        self.admission_input.items[cache.hashed_items..].iter(),
+                        collect_prefixes,
+                    )?
+                }
+                _ => history_proof_from_seed(
+                    canonical::history_context_hash(&[]),
+                    0,
+                    Vec::new(),
+                    self.admission_input.items.iter(),
+                    collect_prefixes,
+                )?,
+            };
+            self.admission_hash_cache = Some(AdmissionHashCache {
+                controls_hash,
+                hash: proof.hash,
+                units: proof.units_total,
+            });
+            (proof.count, proof.digest, proof.prefixes)
         };
         let has_proven_parent = self.parent.parent_id.is_some()
             || self.parent.parent_prompt_metadata.is_some()
@@ -336,10 +401,29 @@ impl GenerationChainWrite {
                 count_user_turns(delta)?,
             )
         };
+        let soft_lineage = if !isolated
+            && !has_proven_parent
+            && parent.is_none()
+            && !ambiguous_prefix
+            && !explicit
+            && self.parent.compaction_input_range.is_none()
+            && self.chain.atomic_state.is_some()
+            && !self.admission_input.items.iter().any(AiItem::is_compaction)
+        {
+            self.chain.soft_lineage.match_request(
+                &principal,
+                &self.admission_input.items,
+                history_epoch,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        } else {
+            None
+        };
         // A zero ordinal with absent turn counters is the durable representation of
         // an unproven ordinal, distinct from a proven history with no prompts.
         // A compacted suffix cannot establish how many prompts preceded it.
-        let ordinal_unknown = ambiguous_prefix
+        let ordinal_unknown = soft_lineage.is_some()
+            || ambiguous_prefix
             || (isolated
                 && (explicit
                     || self.parent.compaction_input_range.is_some()
@@ -387,7 +471,15 @@ impl GenerationChainWrite {
                     })
                 })
             });
-        let window = if self.window_proof_missing
+        let window = if let Some(soft) = soft_lineage.as_ref() {
+            VirtualWindow {
+                id: uuid::Uuid::new_v4(),
+                index: soft
+                    .entry
+                    .virtual_window
+                    .map_or(1, |window| window.index.saturating_add(1)),
+            }
+        } else if self.window_proof_missing
             || (has_proven_parent
                 && self.chain.atomic_state.is_some()
                 && self.parent.parent_atomic_checkpoint_id.is_none())
@@ -417,6 +509,10 @@ impl GenerationChainWrite {
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let inherited_turn = if isolated {
             None
+        } else if let Some(soft) = soft_lineage.as_ref() {
+            (soft.via_tool_continuation && !soft.user_after_match)
+                .then_some(soft.entry.logical_turn)
+                .flatten()
         } else if let Some(turn) = self.parent.parent_logical_turn {
             Some(turn)
         } else if let Some(entry) = parent.as_ref() {
@@ -432,7 +528,19 @@ impl GenerationChainWrite {
         } else {
             None
         };
-        let logical_turn = if increment != 0 {
+        let logical_turn = if let Some(soft) = soft_lineage.as_ref() {
+            if soft.via_tool_continuation && !soft.user_after_match {
+                inherited_turn.unwrap_or(LogicalTurn {
+                    id: admission_id,
+                    created_at_ms,
+                })
+            } else {
+                LogicalTurn {
+                    id: admission_id,
+                    created_at_ms,
+                }
+            }
+        } else if increment != 0 {
             LogicalTurn {
                 id: admission_id,
                 created_at_ms,
@@ -443,24 +551,33 @@ impl GenerationChainWrite {
                 created_at_ms,
             })
         };
-        let (conversation_id, conversation_created_at_ms) = base_metadata
-            .as_ref()
-            .map(|metadata| {
-                (
-                    metadata.client_conversation_id.clone(),
-                    metadata.client_conversation_created_at_ms,
-                )
-            })
-            .or_else(|| {
-                parent.as_ref().map(|entry| {
+        let (conversation_id, conversation_created_at_ms) = if let Some(soft) =
+            soft_lineage.as_ref()
+        {
+            (
+                soft.entry.conversation_id.clone(),
+                soft.entry.conversation_created_at_ms,
+            )
+        } else {
+            base_metadata
+                .as_ref()
+                .map(|metadata| {
                     (
-                        entry.conversation_id.clone(),
-                        entry.conversation_created_at_ms,
+                        metadata.client_conversation_id.clone(),
+                        metadata.client_conversation_created_at_ms,
                     )
                 })
-            })
-            .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
-            .unwrap_or_else(|| (id.clone(), created_at_ms));
+                .or_else(|| {
+                    parent.as_ref().map(|entry| {
+                        (
+                            entry.conversation_id.clone(),
+                            entry.conversation_created_at_ms,
+                        )
+                    })
+                })
+                .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
+                .unwrap_or_else(|| (id.clone(), created_at_ms))
+        };
         let (user_prompt_id, user_prompt_created_at_ms) = if ordinal == 0 {
             (None, None)
         } else if increment == 0 {
@@ -474,50 +591,35 @@ impl GenerationChainWrite {
         } else {
             (Some(id.clone()), Some(created_at_ms))
         };
-        let (atomic_context, atomic_guard) = if let Some(state) = &self.chain.atomic_state {
-            let mut checkpoint = self.parent.parent_atomic_checkpoint_id;
-            let mut parent_guard = None;
-            if checkpoint.is_none()
-                && self.parent.parent_id.is_none()
-                && !isolated
-                && let Some(parent_admission) = parent.as_ref()
-            {
-                // Capture failed admitted state under a separate fenced lease.
-                let parent_id = uuid::Uuid::parse_str(&parent_admission.id)?;
-                let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::acquire_at_epoch(
-                    state.clone(),
-                    principal.clone(),
-                    parent_id,
-                    history_epoch,
-                )
-                .await?;
-                let snapshot = uuid::Uuid::new_v4();
-                guard.checkpoint(snapshot).await?;
-                checkpoint = Some(snapshot);
-                parent_guard = Some(guard);
-            }
-            let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
+        let mut parent_guard = None;
+        let mut parent_checkpoint = soft_lineage
+            .as_ref()
+            .map(|soft| soft.entry.atomic_checkpoint_id)
+            .or(self.parent.parent_atomic_checkpoint_id);
+        if let Some(state) = &self.chain.atomic_state
+            && parent_checkpoint.is_none()
+            && self.parent.parent_id.is_none()
+            && !isolated
+            && let Some(parent_admission) = parent.as_ref()
+        {
+            // Capture failed admitted state under a separate fenced lease.
+            let parent_id = uuid::Uuid::parse_str(&parent_admission.id)?;
+            let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::acquire_at_epoch(
                 state.clone(),
                 principal.clone(),
-                admission_id,
-                checkpoint,
+                parent_id,
                 history_epoch,
             )
             .await?;
-            drop(parent_guard);
-            let context = crate::plugin::execution::AtomicConversationContext {
-                principal: principal.clone(),
-                admission_id,
-                atomic_lease_id: guard.lease_id(),
-            };
-            (Some(context), Some(guard))
-        } else {
-            (None, None)
-        };
+            let snapshot = uuid::Uuid::new_v4();
+            guard.checkpoint(snapshot).await?;
+            parent_checkpoint = Some(snapshot);
+            parent_guard = Some(guard);
+        }
         let admission = crate::storage::PromptAdmission {
             context_window_id: Some(window.id),
             context_window_index: Some(window.index),
-            atomic_lineage_created: atomic_guard.is_some(),
+            atomic_lineage_created: self.chain.atomic_state.is_some(),
             logical_turn_id: logical_turn.id.to_string(),
             logical_turn_created_at_ms: logical_turn.created_at_ms,
             id,
@@ -561,7 +663,7 @@ impl GenerationChainWrite {
                 })
                 .transpose()?
             },
-            principal,
+            principal: principal.clone(),
             // Equal zero ordinals normally require equal logical turns; unknown
             // ordinals do not prove that two distinct turns have equal positions.
             parent_id: if ordinal_unknown {
@@ -574,7 +676,73 @@ impl GenerationChainWrite {
             prefix_digest,
             controls_digest: controls,
         };
-        store.insert_at_epoch(&admission, history_epoch).await?;
+        let (atomic_context, atomic_guard) = if let Some(state) = &self.chain.atomic_state {
+            if store.shares_sql_database() && state.is_sql_backed() {
+                let lease_id = uuid::Uuid::new_v4();
+                let parent_str = parent_checkpoint.map(|id| id.to_string());
+                let committed = state
+                    .fork_atomic_state_and_insert_prompt_admission(
+                        &principal,
+                        &admission.id,
+                        parent_str.as_deref(),
+                        &lease_id.to_string(),
+                        history_epoch,
+                        &admission,
+                    )
+                    .await?;
+                drop(parent_guard);
+                if committed {
+                    let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::from_established(
+                        state.clone(),
+                        principal.clone(),
+                        admission_id,
+                        lease_id,
+                    );
+                    let context = crate::plugin::execution::AtomicConversationContext {
+                        principal,
+                        admission_id,
+                        atomic_lease_id: lease_id,
+                    };
+                    (Some(context), Some(guard))
+                } else {
+                    let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
+                        state.clone(),
+                        principal.clone(),
+                        admission_id,
+                        parent_checkpoint,
+                        history_epoch,
+                    )
+                    .await?;
+                    store.insert_at_epoch(&admission, history_epoch).await?;
+                    let context = crate::plugin::execution::AtomicConversationContext {
+                        principal,
+                        admission_id,
+                        atomic_lease_id: guard.lease_id(),
+                    };
+                    (Some(context), Some(guard))
+                }
+            } else {
+                let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
+                    state.clone(),
+                    principal.clone(),
+                    admission_id,
+                    parent_checkpoint,
+                    history_epoch,
+                )
+                .await?;
+                drop(parent_guard);
+                store.insert_at_epoch(&admission, history_epoch).await?;
+                let context = crate::plugin::execution::AtomicConversationContext {
+                    principal,
+                    admission_id,
+                    atomic_lease_id: guard.lease_id(),
+                };
+                (Some(context), Some(guard))
+            }
+        } else {
+            store.insert_at_epoch(&admission, history_epoch).await?;
+            (None, None)
+        };
         self.history_delta_start = if let Some(start) = failed_prefix_start.filter(|_| {
             self.parent.parent_id.is_none()
                 && self.parent.compaction_input_range.is_none()
@@ -594,6 +762,7 @@ impl GenerationChainWrite {
         self.atomic_context = atomic_context;
         self.atomic_guard = atomic_guard;
         self.prompt_admission = Some(admission);
+        self.admitted_history_epoch = Some(history_epoch);
         self.logical_turn = Some(logical_turn);
         self.virtual_window = Some(window);
         Ok(())

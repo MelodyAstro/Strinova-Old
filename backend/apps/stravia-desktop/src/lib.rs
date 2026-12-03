@@ -4,6 +4,7 @@ mod desktop_icons;
 mod product_update;
 mod startup;
 mod window_geometry;
+mod window_material;
 
 use std::{
     path::{Path, PathBuf},
@@ -247,7 +248,7 @@ pub fn run() {
             product_update::download_product_update,
             product_update::install_product_update,
         ])
-        .build(tauri::generate_context!());
+        .build(desktop_context());
 
     let application = match application {
         Ok(application) => application,
@@ -264,7 +265,10 @@ pub fn run() {
             has_visible_windows,
             ..
         } = &event
-            && !*has_visible_windows
+            && (!*has_visible_windows
+                || app
+                    .get_webview_window("main")
+                    .is_some_and(|window| window.is_minimized().unwrap_or(false)))
         {
             show_main_window(app);
         }
@@ -340,6 +344,23 @@ pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupCo
         gateway.shutdown().await;
     }
     startup.mark_clean_shutdown();
+    // 必须在 request_restart() 拉起新实例前释放目录独占锁，否则 macOS `open -n`
+    // 在旧进程 exit(0) 之前启动新进程，会直接撞上 DataPaths::lock() 冲突进入恢复页。
+    if let Some(lock) = app.try_state::<InstanceLock>() {
+        lock.release();
+    }
+}
+
+struct InstanceLock(parking_lot::Mutex<Option<std::fs::File>>);
+
+impl InstanceLock {
+    fn new(file: std::fs::File) -> Self {
+        Self(parking_lot::Mutex::new(Some(file)))
+    }
+
+    fn release(&self) {
+        let _ = self.0.lock().take();
+    }
 }
 
 struct InitializationDone(Arc<StartupController>);
@@ -410,7 +431,7 @@ async fn initialize_desktop(
         let data_dir = desktop_runtime_dir(&app, root_override.as_deref())?;
         let paths = DataPaths::new(&data_dir);
         paths.prepare()?;
-        let lock = paths.lock()?;
+        let lock = InstanceLock::new(paths.lock()?);
         if !app.manage(lock) || !app.manage(data_dir.clone()) {
             anyhow::bail!("desktop data state was already installed");
         }
@@ -476,6 +497,7 @@ async fn initialize_desktop(
                 Gateway::new(GatewayConfig {
                     data_dir: data_dir.clone(),
                     product_update_download_supported: true,
+                    system_proxy_source: stravia_core::config::SystemProxySource::OperatingSystem,
                     // 未覆盖时由 Core 选择内置生产更新源，避免打包与运行环境各维护一份默认值。
                     update_source_url: std::env::var("STRAVIA_UPDATER_URL").ok(),
                     // 桌面冒烟只使用本地快照，避免测试启动直接访问生产 Catalog。
@@ -499,29 +521,17 @@ async fn initialize_desktop(
         let gateway_ref = gateway
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("gateway initialization state is missing"))?;
-        // 首次后台检查可能仍持有空状态；先加入该检查，避免它在夹具写入后覆盖候选。
+        // 持 check_lock 写入当前时间的新鲜夹具，与 Gateway 首次后台检查互斥且命中 1h 缓存，
+        // 避免后台检查晚到时在 debug 构建中写入 UPDATE_CHECK_DISABLED 覆盖夹具。
         #[cfg(feature = "desktop-e2e")]
         gateway_ref
             .admin()
-            .check_for_updates(stravia_core::admin::updates::UpdateCheckMode::Automatic)
+            .seed_e2e_available_update(
+                "9.9.9",
+                "https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v9.9.9",
+                "https://updates.example.com/api/v1/releases/v9.9.9/manifest.json",
+            )
             .await?;
-        #[cfg(feature = "desktop-e2e")]
-        gateway_ref.storage.settings().set(
-            "product_update_state",
-            &serde_json::json!({
-                "last_success_at": "2026-09-05T00:00:00Z",
-                "last_failure": null,
-                "available_update": {
-                    "version": "9.9.9",
-                    "published_at": "2026-09-04T00:00:00Z",
-                    "release_url": "https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v9.9.9",
-                    "manifest_url": "https://updates.example.com/api/v1/releases/v9.9.9/manifest.json",
-                    "download_available": true,
-                    "download_error": null
-                }
-            })
-            .to_string(),
-        ).await?;
 
         stage = StartupStage::Session;
         startup.stage(&app, stage);
@@ -900,6 +910,7 @@ fn build_main_window(
     {
         tracing::warn!(%error, "failed to configure desktop window geometry");
     }
+    let window_material = window_material::configure(&mut window_config);
     let profile_key = shell_profile_key(preferred_data_dir.unwrap_or_else(|| Path::new("default")));
     let profile_name = format!("{profile_key:016x}");
     let (webview_dir, used_fallback) =
@@ -910,6 +921,7 @@ fn build_main_window(
         };
     // 原生窗口必须带着位置创建；Windows 可能在 WebView 初始化时重置创建后的坐标。
     let window = tauri::WebviewWindowBuilder::from_config(app, &window_config)?
+        .initialization_script(window_material.initialization_script())
         .data_directory(webview_dir)
         .on_download(|webview, event| {
             if let DownloadEvent::Finished { url, path, success } = event
@@ -971,6 +983,11 @@ fn show_main_window(app: &tauri::AppHandle) {
         app.exit(1);
         return;
     };
+    if window.is_minimized().unwrap_or(false)
+        && let Err(error) = window.unminimize()
+    {
+        tracing::debug!(%error, "failed to unminimize main window");
+    }
     if let Err(error) = window.show() {
         tracing::debug!(%error, "failed to show main window");
         return;
@@ -1063,13 +1080,52 @@ fn show_native_fatal_error(message: &str) {
     }
 }
 
+fn desktop_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+pub fn verify_packaged_context() -> anyhow::Result<()> {
+    let context = desktop_context();
+    #[cfg(not(debug_assertions))]
+    {
+        anyhow::ensure!(
+            !tauri::is_dev(),
+            "release desktop binary was built without tauri/custom-protocol; WebView would load devUrl instead of bundled frontend assets"
+        );
+        anyhow::ensure!(
+            context
+                .assets()
+                .get(&tauri::utils::assets::AssetKey::from("index.html"))
+                .is_some(),
+            "release desktop binary is missing embedded index.html frontend asset"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let main_window = context
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == "main")
+            .ok_or_else(|| anyhow::anyhow!("desktop config is missing main window entry"))?;
+        anyhow::ensure!(
+            main_window.transparent && main_window.hidden_title,
+            "macOS desktop binary is missing tauri.macos.conf.json window configuration"
+        );
+    }
+    #[cfg(all(debug_assertions, not(target_os = "macos")))]
+    let _ = context;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn show_native_fatal_error(message: &str) {
     use std::process::Command;
 
     let script = "on run argv\ndisplay dialog (item 1 of argv) with title \"Stravia\" buttons {\"OK\"} default button \"OK\" with icon stop\nend run";
     if !Command::new("/usr/bin/osascript")
-        .args(["-e", script, message])
+        .args(["-e", script, "--", message])
         .status()
         .is_ok_and(|status| status.success())
     {
@@ -1080,4 +1136,29 @@ fn show_native_fatal_error(message: &str) {
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn show_native_fatal_error(_message: &str) {
     eprintln!("Stravia could not create its desktop window.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstanceLock;
+    use stravia_core::data_paths::DataPaths;
+
+    #[test]
+    fn instance_lock_release_unblocks_restarted_instance_before_process_exit() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let paths = DataPaths::new(dir.path());
+        paths.prepare().expect("prepare data paths");
+
+        let lock = InstanceLock::new(paths.lock().expect("acquire initial instance lock"));
+        assert!(
+            paths.lock().is_err(),
+            "second instance must be rejected while initial lock is held"
+        );
+
+        lock.release();
+        let reacquired = paths
+            .lock()
+            .expect("restarted instance must acquire lock immediately after release");
+        drop(reacquired);
+    }
 }

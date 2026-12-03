@@ -366,12 +366,23 @@ impl ProviderModelMetadata {
             "knowledge",
             "release_date",
             "last_updated",
-            "status",
         ] {
             if let Some(Value::String(text)) = object.get_mut(field) {
                 let trimmed = text.trim();
                 if trimmed.len() != text.len() {
                     *text = trimmed.to_string();
+                }
+            }
+        }
+        // 上游发现/目录中的 status 仅接受数据库约束允许的生命周期枚举，
+        // 其余第三方状态值（如 active/ga/空串）归并为空以免中断库存同步。
+        if let Some(Value::String(raw_status)) = object.get("status") {
+            match normalize_lifecycle_status(Some(raw_status)) {
+                Some(canonical) => {
+                    object.insert("status".into(), Value::String(canonical.to_owned()));
+                }
+                None => {
+                    object.remove("status");
                 }
             }
         }
@@ -400,26 +411,16 @@ impl ProviderModelMetadata {
     /// Use the persisted model declaration, never display defaults. Search also
     /// requires support on the selected Vendor channel.
     pub fn supports_route_purpose(&self, purpose: RoutePurpose) -> bool {
-        let capabilities = self
-            .extensions
-            .get("capabilities")
-            .and_then(Value::as_array);
-        let declares = |capability| {
-            capabilities.is_none_or(|values| {
-                values
-                    .iter()
-                    .any(|value| value.as_str() == Some(capability))
-            })
-        };
-        let output = match purpose {
-            RoutePurpose::Inference if declares("infer") => "text",
-            RoutePurpose::Inference => return false,
-            RoutePurpose::ImageGeneration => "image",
-            RoutePurpose::WebSearch => return declares("search"),
-        };
-        self.modalities
-            .as_ref()
-            .is_some_and(|modalities| modalities.output.iter().any(|value| value == output))
+        supports_route_purpose_fields(
+            self.modalities
+                .as_ref()
+                .map(|modalities| modalities.output.as_slice()),
+            self.extensions
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+            purpose,
+        )
     }
 
     pub fn has_specification(&self) -> bool {
@@ -449,7 +450,7 @@ impl ProviderModelMetadata {
     }
 
     pub fn lifecycle_status(&self) -> Option<&str> {
-        self.status.as_deref()
+        normalize_lifecycle_status(self.status.as_deref())
     }
 
     pub fn cost_rules(&self) -> Vec<ProviderModelCostRule> {
@@ -769,6 +770,39 @@ pub struct ProviderModelRecord {
     pub cost_rules: Vec<ProviderModelCostRule>,
 }
 
+/// 仅操作类能力（而非 `image_input` / `reasoning` / `structured_output` 等特性标签）
+/// 才限定模型的路由用途范围；否则旧快照或上游透传的特性标签会误杀推理与搜索用途。
+pub(crate) fn has_explicit_operation_capabilities(values: &[Value]) -> bool {
+    values.iter().any(|value| {
+        matches!(
+            value.as_str(),
+            Some("infer" | "search" | "media_image" | "image_output")
+        )
+    })
+}
+
+fn supports_route_purpose_fields(
+    output_modalities: Option<&[String]>,
+    capabilities: Option<&[Value]>,
+    purpose: RoutePurpose,
+) -> bool {
+    let declares = |capability| {
+        capabilities.is_none_or(|values| {
+            !has_explicit_operation_capabilities(values)
+                || values
+                    .iter()
+                    .any(|value| value.as_str() == Some(capability))
+        })
+    };
+    let output = match purpose {
+        RoutePurpose::Inference if declares("infer") => "text",
+        RoutePurpose::Inference => return false,
+        RoutePurpose::ImageGeneration => "image",
+        RoutePurpose::WebSearch => return declares("search"),
+    };
+    output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
+}
+
 pub(crate) fn eligible_route_purposes(
     metadata: &ProviderModelMetadata,
     search_channel: bool,
@@ -815,15 +849,40 @@ pub fn effective_availability(
     }
 }
 
-/// 一个 Provider 的 Provider Model 总数与可用数。
+/// 一个 Provider 的 Provider Model 总数、可用数与可用模型声明的路由用途。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProviderModelCounts {
     pub total: usize,
     pub available: usize,
+    pub supports_inference: bool,
+    pub supports_image_generation: bool,
+    pub supports_web_search_model: bool,
 }
 
-/// 存储层按 `(provider, 来源, presence, 生命周期, 选择策略)` 分组后的行数。
-/// 这些列都是 `provider_models` 的投影列，聚合不需要读取 `metadata_json`。
+impl ProviderModelCounts {
+    pub fn record_available_purposes(&mut self, metadata: &ProviderModelMetadata) {
+        self.supports_inference |= metadata.supports_route_purpose(RoutePurpose::Inference);
+        self.supports_image_generation |=
+            metadata.supports_route_purpose(RoutePurpose::ImageGeneration);
+        self.supports_web_search_model |= metadata.supports_route_purpose(RoutePurpose::WebSearch);
+    }
+
+    pub fn route_purposes(self, search_channel: bool) -> Vec<RoutePurpose> {
+        let mut purposes = Vec::with_capacity(RoutePurpose::ALL.len());
+        if self.supports_inference {
+            purposes.push(RoutePurpose::Inference);
+        }
+        if self.supports_image_generation {
+            purposes.push(RoutePurpose::ImageGeneration);
+        }
+        if search_channel && self.supports_web_search_model {
+            purposes.push(RoutePurpose::WebSearch);
+        }
+        purposes
+    }
+}
+
+/// 存储层按 `(provider, 来源, presence, 生命周期, 选择策略, 输出模态, 操作能力)` 分组后的行数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderModelStateGroup {
     pub provider_id: String,
@@ -831,10 +890,14 @@ pub struct ProviderModelStateGroup {
     pub presence: String,
     pub lifecycle_status: Option<String>,
     pub selection_policy: String,
+    /// `metadata_json.modalities.output` 的 JSON 数组文本；缺失或非数组时为 `None`。
+    pub output_modalities: Option<String>,
+    /// `metadata_json.capabilities` 的 JSON 数组文本；缺失或非数组时为 `None`。
+    pub capabilities: Option<String>,
     pub count: i64,
 }
 
-/// 把分组行折叠成每个 Provider 的计数；列值非法或计数为负时报错，不跳过。
+/// 把分组行折叠成每个 Provider 的计数与路由用途支持；列值非法或计数为负时报错，不跳过。
 pub fn count_provider_models(
     groups: impl IntoIterator<Item = ProviderModelStateGroup>,
 ) -> anyhow::Result<std::collections::HashMap<String, ProviderModelCounts>> {
@@ -850,8 +913,35 @@ pub fn count_provider_models(
         );
         let entry = counts.entry(group.provider_id).or_default();
         entry.total += count;
-        if available {
+        if available && count > 0 {
             entry.available += count;
+            let output_modalities: Option<Vec<String>> = group
+                .output_modalities
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .context("decode Provider Model output modalities")?;
+            let capabilities: Option<Vec<Value>> = group
+                .capabilities
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .context("decode Provider Model capabilities")?;
+            entry.supports_inference |= supports_route_purpose_fields(
+                output_modalities.as_deref(),
+                capabilities.as_deref(),
+                RoutePurpose::Inference,
+            );
+            entry.supports_image_generation |= supports_route_purpose_fields(
+                output_modalities.as_deref(),
+                capabilities.as_deref(),
+                RoutePurpose::ImageGeneration,
+            );
+            entry.supports_web_search_model |= supports_route_purpose_fields(
+                output_modalities.as_deref(),
+                capabilities.as_deref(),
+                RoutePurpose::WebSearch,
+            );
         }
     }
     Ok(counts)
@@ -1618,6 +1708,7 @@ pub struct ProviderModelSyncState {
 pub struct ProviderModelInventory {
     pub total: usize,
     pub available: usize,
+    pub route_purposes: Vec<RoutePurpose>,
     pub in_progress: bool,
     pub last_check: Option<ProviderModelLastCheck>,
 }
@@ -1678,7 +1769,7 @@ pub(crate) fn same_discovery_provider(
         && left.adapter_credentials == right.adapter_credentials
         && left.vendor_options == right.vendor_options
         && left.auth_mode == right.auth_mode
-        && left.use_proxy == right.use_proxy
+        && left.proxy_mode == right.proxy_mode
         && left.is_enabled == right.is_enabled
         && left.updated_at == right.updated_at
 }
@@ -1806,6 +1897,15 @@ pub struct RestoreProviderModelSync {
 pub struct UpdateProviderModelSelection {
     pub policy: ProviderModelSelectionPolicy,
     pub revision: i64,
+}
+
+pub(crate) fn normalize_lifecycle_status(status: Option<&str>) -> Option<&'static str> {
+    match status?.trim().to_ascii_lowercase().as_str() {
+        "alpha" => Some("alpha"),
+        "beta" => Some("beta"),
+        "deprecated" => Some("deprecated"),
+        _ => None,
+    }
 }
 
 pub fn normalize_model_id(model_id: &str) -> anyhow::Result<String> {
@@ -1955,5 +2055,74 @@ mod tests {
             metadata.reasoning_efforts.unwrap(),
             ["custom", "none", "max"]
         );
+    }
+
+    #[test]
+    fn feature_tags_in_capabilities_do_not_mask_inference_or_search_purposes() {
+        use super::RoutePurpose;
+
+        let trait_only = ProviderModelMetadata::from_value(
+            "claude-sonnet-5-5",
+            json!({
+                "capabilities": ["image_input", "structured_output", "reasoning"],
+                "modalities": {"input": ["text", "image"], "output": ["text"]}
+            }),
+        )
+        .unwrap();
+        assert!(trait_only.supports_route_purpose(RoutePurpose::Inference));
+        assert!(trait_only.supports_route_purpose(RoutePurpose::WebSearch));
+        assert!(!trait_only.supports_route_purpose(RoutePurpose::ImageGeneration));
+
+        let upstream_endpoints = ProviderModelMetadata::from_value(
+            "gpt-compat",
+            json!({
+                "capabilities": ["/v1/chat/completions", "/v1/responses"],
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }),
+        )
+        .unwrap();
+        assert!(upstream_endpoints.supports_route_purpose(RoutePurpose::Inference));
+
+        let image_only = ProviderModelMetadata::from_value(
+            "image-gen",
+            json!({
+                "capabilities": ["media_image"],
+                "modalities": {"input": ["text"], "output": ["text", "image"]}
+            }),
+        )
+        .unwrap();
+        assert!(!image_only.supports_route_purpose(RoutePurpose::Inference));
+        assert!(!image_only.supports_route_purpose(RoutePurpose::WebSearch));
+        assert!(image_only.supports_route_purpose(RoutePurpose::ImageGeneration));
+
+        let search_only = ProviderModelMetadata::from_value(
+            "search-only",
+            json!({
+                "capabilities": ["search"],
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }),
+        )
+        .unwrap();
+        assert!(!search_only.supports_route_purpose(RoutePurpose::Inference));
+        assert!(search_only.supports_route_purpose(RoutePurpose::WebSearch));
+    }
+
+    #[test]
+    fn source_status_normalizes_known_lifecycle_values_and_drops_unknown_strings() {
+        for (raw, expected) in [
+            ("alpha", Some("alpha")),
+            (" BETA ", Some("beta")),
+            ("Deprecated", Some("deprecated")),
+            ("active", None),
+            ("ga", None),
+            ("", None),
+            ("   ", None),
+        ] {
+            let metadata =
+                ProviderModelMetadata::from_source_value("model", json!({ "status": raw }))
+                    .unwrap();
+            assert_eq!(metadata.status.as_deref(), expected, "raw={raw:?}");
+            assert_eq!(metadata.lifecycle_status(), expected, "raw={raw:?}");
+        }
     }
 }

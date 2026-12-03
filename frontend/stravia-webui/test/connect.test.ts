@@ -1,12 +1,22 @@
 import { describe, expect, test } from 'bun:test'
 
-import { apiKeyAllowsModel, buildCode, defineClientModel, maskApiKey } from '../src/lib/connect'
+import { CLI_TOOLS, apiKeyAllowsModel, buildCode, defineClientModel, maskApiKey } from '../src/lib/connect'
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
-  test('treats an empty API Key model scope as unrestricted', () => {
-    expect(apiKeyAllowsModel([], 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel(['other-model-id'], 'model-id')).toBe(false)
+  test('uses Open Responses for every non-Claude Connect Client', () => {
+    expect(CLI_TOOLS.find((tool) => tool.id === 'claude-code')?.protocol).toBe('anthropic-messages')
+    for (const tool of CLI_TOOLS) {
+      if (tool.id === 'claude-code') continue
+      expect(tool.protocol).toBe('open-responses')
+    }
+  })
+
+  test('respects explicit allow_all_models and allows empty restricted allowlists', () => {
+    expect(apiKeyAllowsModel({ allow_all_models: true, model_ids: [] }, 'model-id')).toBe(true)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: [] }, 'model-id')).toBe(false)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['model-id'] }, 'model-id')).toBe(true)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['other-model-id'] }, 'model-id')).toBe(false)
   })
 
   test('masks API Keys consistently without exposing most of the prefix', () => {

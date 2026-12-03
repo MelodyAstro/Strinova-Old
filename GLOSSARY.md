@@ -108,10 +108,10 @@
 同一「上游连接（Provider）+ 上游模型」组合在严格滑动 60 秒内可发出的上游请求数。跨 Route 共享同一目的地的计数，每次实际上游请求（含重试）各计一次。限流不改变目标的健康状态、失败计数或冷却状态。
 - **避免混用**：Target 健康状态、Route 限流、并发池。
 
-### 共享出站代理配置与更新代理偏好（Shared Outbound Proxy / Update Proxy Preference）
-- **共享出站代理配置**：实例级可选代理地址与绕过规则，供模型 Provider、外部 Web Provider 与产品更新按需选用；它不是全局强制代理开关。
-- **产品更新代理偏好**：产品检查与下载更新时是否走共享出站代理的独立选择。
-- **避免混用**：全局代理开关、系统代理配置。
+### 出站代理列表与代理选择（Outbound Proxy List / Proxy Selection）
+- **出站代理列表（Outbound Proxy List）**：实例级命名的出站代理配置列表（每条包含可选名称与代理地址，不含绕过规则），供模型 Provider、外部 Web Provider 与产品更新/插件市场按需选用。
+- **代理选择（Proxy Selection）**：单个上游连接或产品更新的出站代理策略，可选「不使用代理」「使用系统代理」（新建默认值；Desktop 动态读取操作系统代理配置，Server 读取进程代理环境变量，未配置时自动直连）或代理列表中的指定条目。
+- **避免混用**：全局强制代理开关、绕过地址规则。
 
 ---
 
@@ -316,9 +316,9 @@
 
 ### 联网搜索、网页读取与外部 Web Provider
 - **联网搜索（Web Search）**：将查询转为带来源校验的 **搜索报告（Search Report）** 的能力，提交不可变的 **搜索轮次（Search Turn）**，每个经核验的引用条目为 **搜索来源（Search Source）**（`stravia://turns/<id>/sources/<ordinal>`）。
-- **搜索后端（Search Backend）**：分为 **Local Agent**（使用外部 Web Provider 提供的内部搜索/抓取叶子与研究预算，支持续接）与 **External Route**（由具备完整搜索能力的供应商插件路由单次执行，不支持续接），两者互不自动回退。
+- **搜索后端（Search Backend）**：由具备完整搜索能力的供应商插件路由（**External Route**，用途为 `web_search`）单次执行，不支持续接。
 - **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用平台门禁与透明注入项。
-- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由仍可通过供应商插件使用。
+- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。
 - **避免混用**：把普通网页读取当成完整研究搜索；把底层 Web Provider 当成模型路由 Target。
 
 ### 多模态理解与媒体生成（Media Understanding / Media Generation）
@@ -332,7 +332,7 @@
 - **避免混用**：Session 存储、长期记忆（Memory）、控制台对话的浏览器本地历史、调试包。
 
 ### 内置 MCP 与商业版集中式 MCP 管控边界（Built-in MCP / Commercial MCP Hub）
-- **内置 MCP（Built-in MCP，社区版 CE）**：社区版仅通过统一 `/mcp` 端点暴露平台内置工具（如 `StraviaRead`、`generate`、联网搜索等），按 API Key 的 `mcp_access_enabled` 总开关控制可见性；不提供外部 MCP 接入、HTTP 转 MCP 桥接、分组编排或细粒度作用域子路径（`/mcp/category/*`、`/mcp/server/*`、`/mcp/group/*` 返回 404）。
+- **内置 MCP（Built-in MCP，社区版 CE）**：社区版仅通过统一 `/mcp` 端点暴露平台内置工具（如 `StraviaRead`、`StraviaGenerate`、联网搜索等），按 API Key 的 `mcp_access_enabled` 总开关控制可见性；不提供外部 MCP 接入、HTTP 转 MCP 桥接、分组编排或细粒度作用域子路径（`/mcp/category/*`、`/mcp/server/*`、`/mcp/group/*` 返回 404）。
 - **集中式 MCP 管控与 HTTP 转 MCP 桥接（商业版 `StraviaPlatformEE` Pro / Enterprise）**：通过社区版暴露的 `McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions` 与 WebUI 扩展点在商业版仓库中实现并受离线 License capability（`mcp_external`、`mcp_http_bridge`）门禁控制，提供外部 MCP（Streamable HTTP）接入与透明注入、HTTP 转 MCP 桥接（含 Artifact 附件上传与纯文本绑定）、自定义分组、多作用域 `/mcp*` 入口及独立的 API Key MCP 策略表。
 - **避免混用**：MCP Provider、插件、Agent Definition、Route、Webhook、模型绑定、Platform Capability Gate。
 

@@ -469,6 +469,7 @@ async fn failed_parent_delete_restores_children_and_usage(
         "UPDATE interaction_observations SET last_active_at=0 WHERE id='atomic-retention';
 INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES (900000,0,'atomic-retention','atomic-retention','fixture',{payload});
 INSERT INTO observation_pending_tools (principal,tool_id,run_id,interaction_id,expires_at) VALUES ('owner','atomic-tool','atomic-retention','atomic-retention',0);
+INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,interaction_id,expires_at) VALUES ('owner','abcdefghijklmnopqrstuvwxyzab','atomic-retention','atomic-retention',0);
 INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES ('atomic-retention','atomic-retention','owner','fixture',0);"
     ))
     .await?;
@@ -486,6 +487,7 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
         "SELECT COUNT(*) FROM target_attempt_observations WHERE id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
+        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
     ] {
         assert_eq!(db.scalar(sql).await?, 1);
@@ -505,6 +507,7 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
     for sql in [
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
+        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_id='atomic-retention'",
     ] {
@@ -987,23 +990,18 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
         eprintln!("skip PostgreSQL durable usage hard cases: DB_URL is not set");
         return Ok(());
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("stravia_usage_hard_cases_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
+    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+        &url,
+        "stravia_usage_hard_cases",
+        1,
+    )
+    .await?;
+    let isolated_url = isolated.isolated_url()?;
+    let schema = isolated.schema().to_owned();
     let result = async {
-        // SQLx 0.9's PgConnectOptions::to_url_lossy omits startup options.
-        // Preserve the original URL and encode search_path for the storage URL parser.
-        let mut isolated_url = url::Url::parse(&url)?;
-        isolated_url
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
+        // Connect through PostgresStorage to preserve the real storage URL parser contract.
         let storage = PostgresStorage::connect(crate::storage::sql::config::SqlBackendConfig {
-            url: isolated_url.to_string(),
+            url: isolated_url,
             max_connections: 1,
             min_connections: 0,
             ..Default::default()
@@ -1011,7 +1009,7 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
         .await?;
         let pool = storage.pool().clone();
         let result = async {
-            // Fail before migrations or data changes if isolation is ever lost again.
+            // Fail before data changes if isolation is ever lost again.
             let current_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()")
                 .fetch_one(&pool)
                 .await?;
@@ -1019,7 +1017,6 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
                 current_schema.as_deref() == Some(schema.as_str()),
                 "PostgreSQL hard-case fixture did not select its isolated schema"
             );
-            crate::migrations::migrate_postgres(&pool, None).await?;
             let directory = tempfile::tempdir()?;
             let db = Database::Postgres(pool.clone());
             let observation = db.observation(directory.path())?;
@@ -1041,10 +1038,7 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
         result
     }
     .await;
-    let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await;
-    admin.close().await;
+    let cleanup = isolated.close().await;
     result?;
     cleanup?;
     Ok(())

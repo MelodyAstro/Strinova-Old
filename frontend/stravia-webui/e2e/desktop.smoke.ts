@@ -124,6 +124,52 @@ async function refreshDesktop(): Promise<void> {
   )
 }
 
+async function nativeClipboardMatches(expected: string): Promise<boolean> {
+  const normalizedExpected = expected.replaceAll('\r\n', '\n')
+  if (process.platform === 'win32') {
+    // 原生读取器内比较，避免输出剪贴板内容或测试密钥；只统一 Windows CRLF，不丢弃其他空白。
+    const { stdout } = await promisify(execFile)(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-Command',
+        '$ErrorActionPreference = \'Stop\'; $actual = [string](Get-Clipboard -Raw); $expected = $env:STRAVIA_EXPECTED_CLIPBOARD; $actual.Replace("`r`n", "`n") -ceq $expected.Replace("`r`n", "`n")',
+      ],
+      { windowsHide: true, env: { ...process.env, STRAVIA_EXPECTED_CLIPBOARD: expected } },
+    )
+    return stdout.trim() === 'True'
+  }
+  if (process.platform === 'darwin') {
+    const { stdout } = await promisify(execFile)('pbpaste', [], { encoding: 'utf8' })
+    return stdout.replaceAll('\r\n', '\n') === normalizedExpected
+  }
+  const candidates: Array<[string, string[]]> = process.env.WAYLAND_DISPLAY
+    ? [['wl-paste', ['--no-newline']]]
+    : [
+        ['xclip', ['-o', '-selection', 'clipboard']],
+        ['xsel', ['--clipboard', '--output']],
+      ]
+  let missingTools = 0
+  for (const [command, args] of candidates) {
+    try {
+      const { stdout } = await promisify(execFile)(command, args, { encoding: 'utf8' })
+      return stdout.replaceAll('\r\n', '\n') === normalizedExpected
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        missingTools += 1
+        continue
+      }
+      return false
+    }
+  }
+  if (missingTools === candidates.length) {
+    throw new Error('Native Linux clipboard check requires xclip, xsel, or wl-paste')
+  }
+  return false
+}
+
 async function unusedPort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((resolve, reject) => {
@@ -162,7 +208,7 @@ describe('Stravia desktop smoke', () => {
             base_url: 'https://native-purpose.invalid',
           },
           credential: { type: 'none' },
-          use_proxy: false,
+          proxy_mode: 'none',
         }),
       }),
       'Provider',
@@ -204,10 +250,8 @@ describe('Stravia desktop smoke', () => {
           modelId,
         )
         if (input.purpose === 'image_generation') {
-          expect(rejected.status).toBe(200)
-          const envelope = JSON.parse(rejected.body) as { error: string }
-          expect(typeof envelope.error).toBe('string')
-          const error = JSON.parse(envelope.error) as {
+          expect(rejected.status).toBe(400)
+          const error = JSON.parse(rejected.body) as {
             code: string
             params: { provider_id: string; model_id: string; purpose: string }
           }
@@ -1007,7 +1051,7 @@ describe('Stravia desktop smoke', () => {
     await $('button=Test matching').click()
     const result = await $('[aria-labelledby="test-results-title"] li button')
     await expect(result).toBeDisplayed()
-    await expect(result).toHaveText(expect.stringContaining('Line 2, column 1'))
+    await expect(result).toHaveText(expect.stringContaining('Line 2, col 1'))
     await result.click()
     expect(
       await browser.execute(() => {
@@ -1096,6 +1140,7 @@ describe('Stravia desktop smoke', () => {
 
     expect(await adminRequest(replacementPort, '/updates')).toMatchObject({
       download_supported: true,
+      last_failure: null,
       available_update: { version: '9.9.9', download_available: true },
     })
     await openSettingsGroup('general')
@@ -1182,7 +1227,7 @@ describe('Stravia desktop smoke', () => {
               base_url: 'https://desktop-smoke.invalid',
             },
             credential: { type: 'none' },
-            use_proxy: false,
+            proxy_mode: 'none',
           }),
         }),
         'Provider',
@@ -1247,24 +1292,10 @@ describe('Stravia desktop smoke', () => {
         return preview.textContent
       })
       await copyConfiguration.click()
-      await browser.waitUntil(
-        async () => {
-          // 原生读取器内比较，避免输出剪贴板内容或测试密钥；只统一 Windows CRLF，不丢弃其他空白。
-          const { stdout } = await promisify(execFile)(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-STA',
-              '-Command',
-              '$ErrorActionPreference = \'Stop\'; $actual = [string](Get-Clipboard -Raw); $expected = $env:STRAVIA_EXPECTED_CLIPBOARD; $actual.Replace("`r`n", "`n") -ceq $expected.Replace("`r`n", "`n")',
-            ],
-            { windowsHide: true, env: { ...process.env, STRAVIA_EXPECTED_CLIPBOARD: renderedConfiguration } },
-          )
-          return stdout.trim() === 'True'
-        },
-        { timeout: 10_000, timeoutMsg: 'native clipboard did not contain the rendered configuration' },
-      )
+      await browser.waitUntil(() => nativeClipboardMatches(renderedConfiguration), {
+        timeout: 10_000,
+        timeoutMsg: 'native clipboard did not contain the rendered configuration',
+      })
 
       await writeConfiguration.click()
       let writtenConfig: unknown
@@ -1484,7 +1515,7 @@ describe('Stravia desktop smoke', () => {
           },
           credential: { type: 'none' },
           vendor_options: {},
-          use_proxy: false,
+          proxy_mode: 'none',
         }),
         'Tray provider',
       )

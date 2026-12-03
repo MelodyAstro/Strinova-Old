@@ -236,7 +236,7 @@ async fn read_tool_responses_schema_accepts_path_and_body() {
     )
     .await
     .expect("gateway");
-    let tool = read::ReadTool::new(&gateway, &mut Vec::new()).expect("read tool");
+    let tool = read::ReadTool::new(&gateway);
     let mcp_schema = McpTool::input_schema(&tool);
     let registry = PlatformToolRegistry::new(vec![Arc::new(tool)]).expect("registry");
     let exposed = registry
@@ -300,6 +300,7 @@ async fn test_app_with_tools(mcp_tools: Vec<Arc<dyn McpTool>>) -> TestApp {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -338,6 +339,7 @@ async fn set_rpm_limit(app: &TestApp, limit: i32) {
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -430,6 +432,7 @@ async fn media_test_app_with_answer(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -470,7 +473,7 @@ async fn media_test_app_with_answer(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Media Provider");
@@ -505,6 +508,7 @@ async fn media_test_app_with_answer(
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -1145,7 +1149,7 @@ async fn official_client_reads_html_and_raw_text_without_media_execution() {
         result.structured_content
     );
     let result = result.structured_content.unwrap();
-    assert_eq!(result["content"], "café & thé");
+    assert_eq!(result["content"], "café \\& thé");
     assert_eq!(result["representation"], "markdown");
     assert_eq!(result["question_applied"], false);
     assert!(result.get("download_url").is_none());
@@ -1283,6 +1287,7 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -1327,6 +1332,7 @@ async fn media_tool_requires_mcp_access_independently_from_transparent_injection
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -1355,6 +1361,7 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
                 transparent_injection_enabled: Some(false),
                 transparent_injections: Some(Default::default()),
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -1368,8 +1375,6 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
         revision: 1,
         enabled: true,
         backend: None,
-        max_turns: 12,
-        total_time_seconds: 600,
         updated_at: "2026-08-17T00:00:00Z".into(),
     })
     .await
@@ -1392,6 +1397,7 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -1462,6 +1468,7 @@ async fn mcp_transport_preserves_bearer_only_authentication_mappings() {
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -1531,7 +1538,8 @@ async fn expired_mcp_credential_uses_canonical_unauthorized_status() {
                 mcp_access_enabled: None,
                 transparent_injection_enabled: None,
                 transparent_injections: None,
-                expires_at: Some("2000-01-01T00:00:00Z".into()),
+                expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },

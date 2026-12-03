@@ -6,8 +6,7 @@ use crate::{
 
 pub(super) async fn source() -> anyhow::Result<(tempfile::TempDir, sqlx::SqlitePool, DynStorage)> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let source: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     Ok((directory, pool, source))
 }
@@ -26,7 +25,7 @@ fn provider() -> CreateProviderRecord {
         adapter_credentials: "{}".into(),
         vendor_options: "{\"old\":true}".into(),
         auth_mode: "apikey".into(),
-        use_proxy: false,
+        proxy_mode: "none".into(),
     }
 }
 
@@ -138,6 +137,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }]),
             default_thinking_level: None,
@@ -158,6 +158,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
             expires_at: None,
+            allow_all_models: Some(false),
             model_ids: vec![route_id.clone()],
         })
         .await?;
@@ -210,6 +211,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
             },
         )
@@ -233,10 +235,11 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
         .expect("key after currency conversion");
     assert_ne!(converted.spend_limit_nanos, Some(original_limit));
 
-    // Deleting the bound route cascades into api_key_models; cache must invalidate immediately.
+    // Deleting the bound route cascades into api_key_models; cache must invalidate immediately
+    // and restricted keys must remain restricted (never escalating to allow_all_models).
     config.routes().delete("route-a").await?;
     assert!(auth.list_bound_model_ids(&created.id).await?.is_empty());
-    assert!(auth.model_access_allowed(&created.id, "any-route").await?);
+    assert!(!auth.model_access_allowed(&created.id, "any-route").await?);
 
     // Deleting key must invalidate immediately across every lookup.
     api_keys.delete(&created.id).await?;

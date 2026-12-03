@@ -189,8 +189,8 @@ pub struct Provider {
     pub vendor_options: String,
     #[serde(default = "default_provider_auth_mode")]
     pub auth_mode: String,
-    #[serde(default)]
-    pub use_proxy: bool,
+    #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
+    pub proxy_mode: String,
     /// Latest effective Provider cost basis; read-only runtime projection.
     #[serde(default)]
     #[sqlx(skip)]
@@ -446,6 +446,26 @@ pub const DEFAULT_FIRST_TOKEN_TIMEOUT_MS: i64 = 120_000;
 pub const DEFAULT_TARGET_RETRY_BUDGET: i32 = 5;
 pub const DEFAULT_TARGET_COOLDOWN_MS: i64 = 120_000;
 
+/// 同层同模型组内 Target 的配置归属：跟随组共享或单账号独立覆盖。
+/// 生效的 4 项配置仍物化在每条 Target 行上，选路热路径不读取此字段。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum TargetConfigMode {
+    #[default]
+    Shared,
+    Custom,
+}
+
+impl TargetConfigMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Custom => "custom",
+        }
+    }
+}
+
 const fn default_target_enabled() -> bool {
     true
 }
@@ -460,6 +480,7 @@ pub struct TargetConfig {
     pub first_token_timeout_ms: i64,
     pub target_retry_budget: i32,
     pub target_cooldown_ms: i64,
+    pub config_mode: TargetConfigMode,
     pub created_at: String,
     pub thinking_level_map: Vec<ThinkingLevelMapping>,
     /// 管理面读取时从 Provider Model 快照投影的展示名；不持久化，存储层读出时为 `None`，
@@ -496,6 +517,7 @@ pub struct TargetView<'a> {
     pub first_token_timeout_ms: i64,
     pub target_retry_budget: i32,
     pub target_cooldown_ms: i64,
+    pub config_mode: TargetConfigMode,
     pub created_at: &'a str,
     pub thinking_level_map: &'a [ThinkingLevelMapping],
 }
@@ -515,6 +537,7 @@ impl<'a> From<&'a TargetConfig> for TargetView<'a> {
             first_token_timeout_ms: target.first_token_timeout_ms,
             target_retry_budget: target.target_retry_budget,
             target_cooldown_ms: target.target_cooldown_ms,
+            config_mode: target.config_mode,
             created_at: &target.created_at,
             thinking_level_map: &target.thinking_level_map,
         }
@@ -579,6 +602,7 @@ pub struct ApiKey {
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub allow_all_models: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +628,7 @@ pub struct ApiKeyWithBindings {
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub allow_all_models: bool,
     pub model_ids: Vec<String>,
 }
 
@@ -616,8 +641,8 @@ pub struct CreateProvider {
     pub credential: ProviderCredentialInput,
     #[serde(default)]
     pub vendor_options: serde_json::Map<String, serde_json::Value>,
-    #[serde(default)]
-    pub use_proxy: bool,
+    #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
+    pub proxy_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,7 +698,7 @@ pub struct CreateProviderRecord {
     pub adapter_credentials: String,
     pub vendor_options: String,
     pub auth_mode: String,
-    pub use_proxy: bool,
+    pub proxy_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -693,7 +718,7 @@ pub struct UpdateProvider {
     #[serde(default)]
     pub vendor_options: Option<serde_json::Map<String, serde_json::Value>>,
     pub auth_mode: Option<String>,
-    pub use_proxy: Option<bool>,
+    pub proxy_mode: Option<String>,
     pub is_enabled: Option<bool>,
     /// Internal flag, never serialized: admin updates resolve into a
     /// full-field rewrite, so the store cannot distinguish "the caller
@@ -719,7 +744,7 @@ impl UpdateProvider {
             || self.adapter_credentials.is_some()
             || self.vendor_options.is_some()
             || self.auth_mode.is_some()
-            || self.use_proxy.is_some()
+            || self.proxy_mode.is_some()
     }
 }
 
@@ -803,6 +828,8 @@ pub struct CreateTarget {
     pub target_retry_budget: Option<i32>,
     pub target_cooldown_ms: Option<i64>,
     #[serde(default)]
+    pub config_mode: Option<TargetConfigMode>,
+    #[serde(default)]
     pub thinking_level_map: Vec<ThinkingLevelMapping>,
 }
 
@@ -840,6 +867,8 @@ pub struct CreateApiKey {
     #[serde(default)]
     pub transparent_injections: TransparentInjectionSet,
     #[serde(default)]
+    pub allow_all_models: Option<bool>,
+    #[serde(default)]
     pub model_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -858,7 +887,9 @@ pub struct UpdateApiKey {
     pub transparent_injection_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present")]
     pub transparent_injections: Option<TransparentInjectionSet>,
-    pub expires_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub expires_at: Option<Option<String>>,
+    pub allow_all_models: Option<bool>,
     pub model_ids: Option<Vec<String>>,
 }
 
@@ -1028,7 +1059,8 @@ pub struct WebProvider {
     pub kind: String,
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
-    pub use_proxy: bool,
+    #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
+    pub proxy_mode: String,
     #[serde(skip_serializing)]
     pub config_json: Option<Json<serde_json::Value>>,
     pub last_test_success: Option<bool>,
@@ -1042,8 +1074,8 @@ pub struct CreateWebProvider {
     pub name: String,
     pub kind: String,
     pub api_key: Option<String>,
-    #[serde(default)]
-    pub use_proxy: bool,
+    #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
+    pub proxy_mode: String,
     #[serde(default)]
     pub config: Option<serde_json::Value>,
 }
@@ -1069,7 +1101,7 @@ pub struct UpdateWebProvider {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub api_key: Option<Option<String>>,
-    pub use_proxy: Option<bool>,
+    pub proxy_mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub config: Option<Option<serde_json::Value>>,
 }
@@ -1081,7 +1113,7 @@ pub struct WebProviderView {
     pub name: String,
     pub kind: String,
     pub api_key_configured: bool,
-    pub use_proxy: bool,
+    pub proxy_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     pub capabilities: Option<WebProviderCapabilities>,

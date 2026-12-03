@@ -58,7 +58,7 @@ export const CLI_TOOLS: ReadonlyArray<{
   protocol: GatewayProtocol
   description: () => string
 }> = [
-  { id: 'codex-cli', name: 'Codex', protocol: 'open-responses', description: m.connect_tool_codex_description },
+  { id: 'codex-cli', name: 'Codex CLI', protocol: 'open-responses', description: m.connect_tool_codex_description },
   { id: 'chatgpt', name: 'ChatGPT', protocol: 'open-responses', description: m.connect_tool_chatgpt_description },
   {
     id: 'claude-code',
@@ -67,21 +67,16 @@ export const CLI_TOOLS: ReadonlyArray<{
     description: m.connect_tool_claude_description,
   },
   { id: 'opencode', name: 'OpenCode', protocol: 'open-responses', description: m.connect_tool_opencode_description },
-  { id: 'openclaw', name: 'OpenClaw', protocol: 'openai-compatible', description: m.connect_tool_openclaw_description },
+  { id: 'openclaw', name: 'OpenClaw', protocol: 'open-responses', description: m.connect_tool_openclaw_description },
   {
     id: 'hermes-agent',
     name: 'Hermes Agent',
-    protocol: 'openai-compatible',
+    protocol: 'open-responses',
     description: m.connect_tool_hermes_description,
   },
-  { id: 'trae', name: 'TRAE', protocol: 'openai-compatible', description: m.connect_tool_trae_description },
-  {
-    id: 'workbuddy',
-    name: 'WorkBuddy',
-    protocol: 'openai-compatible',
-    description: m.connect_tool_workbuddy_description,
-  },
-  { id: 'zcode', name: 'ZCode', protocol: 'openai-compatible', description: m.connect_tool_zcode_description },
+  { id: 'trae', name: 'TRAE', protocol: 'open-responses', description: m.connect_tool_trae_description },
+  { id: 'workbuddy', name: 'WorkBuddy', protocol: 'open-responses', description: m.connect_tool_workbuddy_description },
+  { id: 'zcode', name: 'ZCode', protocol: 'open-responses', description: m.connect_tool_zcode_description },
   {
     id: 'deepseek-harness',
     name: 'DeepSeek Harness',
@@ -105,8 +100,8 @@ export function defineClientModel(model: Route): ClientModelDefinition {
   }
 }
 
-export function apiKeyAllowsModel(modelIds: readonly string[], modelId: string): boolean {
-  return modelIds.length === 0 || modelIds.includes(modelId)
+export function apiKeyAllowsModel(key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>, modelId: string): boolean {
+  return key.allow_all_models || key.model_ids.includes(modelId)
 }
 
 export function apiKeyExpiryTime(expiresAt: ApiKey['expires_at']): number {
@@ -130,7 +125,7 @@ export function eligibleConnectKeys(keys: readonly ApiKey[], models: readonly Ro
   const now = Date.now()
   return keys.filter((key) => {
     if (apiKeyReadOnlyReason(key, now)) return false
-    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key.model_ids, model.id))
+    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
   })
 }
 

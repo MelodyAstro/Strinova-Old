@@ -1,4 +1,95 @@
 use super::*;
+use std::collections::{BTreeMap, HashMap};
+
+/// 计算路由目标分组使用的供应商类型键：
+/// 同一供应商类型下相同上游模型 ID 才聚合为一个模型组；
+/// `custom` 通用配置按线协议进一步区分，避免不同协议的自定义连接错误聚合。
+pub(super) fn target_group_provider_type(provider: &crate::db::models::Provider) -> String {
+    if let Some(vendor) = provider
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if vendor == "custom" {
+            let protocol = provider.protocol.trim();
+            return if protocol.is_empty() {
+                "custom".to_owned()
+            } else {
+                format!("custom:{protocol}")
+            };
+        }
+        return vendor.to_owned();
+    }
+    if let Some(preset) = provider
+        .preset_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return preset.to_owned();
+    }
+    let protocol = provider.protocol.trim();
+    if !protocol.is_empty() {
+        return protocol.to_owned();
+    }
+    format!("provider:{}", provider.id.trim())
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct EffectiveTargetProfile {
+    first_token_timeout_ms: i64,
+    target_retry_budget: i32,
+    target_cooldown_ms: i64,
+    controls: Vec<(
+        ThinkingLevel,
+        Option<stravia_runtime_contract::thinking::TargetThinkingControl>,
+    )>,
+}
+
+fn effective_create_target_profile(target: &CreateTarget) -> EffectiveTargetProfile {
+    EffectiveTargetProfile {
+        first_token_timeout_ms: target
+            .first_token_timeout_ms
+            .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
+        target_retry_budget: target
+            .target_retry_budget
+            .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
+        target_cooldown_ms: target
+            .target_cooldown_ms
+            .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+        controls: ThinkingLevel::ALL
+            .into_iter()
+            .map(|level| {
+                let control = target
+                    .thinking_level_map
+                    .iter()
+                    .find(|row| row.level == level)
+                    .map(|row| row.control.clone());
+                (level, control)
+            })
+            .collect(),
+    }
+}
+
+fn effective_saved_target_profile(target: &TargetConfig) -> EffectiveTargetProfile {
+    EffectiveTargetProfile {
+        first_token_timeout_ms: target.first_token_timeout_ms,
+        target_retry_budget: target.target_retry_budget,
+        target_cooldown_ms: target.target_cooldown_ms,
+        controls: ThinkingLevel::ALL
+            .into_iter()
+            .map(|level| {
+                let control = target
+                    .thinking_level_map
+                    .iter()
+                    .find(|row| row.level == level)
+                    .map(|row| row.control.clone());
+                (level, control)
+            })
+            .collect(),
+    }
+}
 
 impl RouteModule<'_> {
     pub(super) async fn prepare_thinking_maps(
@@ -81,18 +172,157 @@ impl RouteModule<'_> {
             target.thinking_level_map = ThinkingLevel::ALL
                 .into_iter()
                 .map(|level| {
+                    let generated_row = generated
+                        .iter()
+                        .find(|row| row.level == level)
+                        .cloned()
+                        .expect("generated map contains every Thinking Level");
                     submitted
                         .iter()
                         .find(|row| row.level == level)
                         .cloned()
                         .map(|mut row| {
-                            row.source = ThinkingMappingSource::Overridden;
+                            if !(row.source == ThinkingMappingSource::Generated
+                                && row.control == generated_row.control)
+                            {
+                                row.source = ThinkingMappingSource::Overridden;
+                            }
                             row
                         })
-                        .or_else(|| generated.iter().find(|row| row.level == level).cloned())
-                        .expect("generated map contains every Thinking Level")
+                        .unwrap_or(generated_row)
                 })
                 .collect();
+        }
+        Ok(())
+    }
+
+    async fn resolve_provider_types(
+        &self,
+        targets: &[CreateTarget],
+    ) -> anyhow::Result<HashMap<String, String>> {
+        let mut types = HashMap::new();
+        for target in targets {
+            let provider_id = target.provider_id.trim();
+            if provider_id.is_empty() || types.contains_key(provider_id) {
+                continue;
+            }
+            let provider = self.get_provider(provider_id).await?;
+            types.insert(
+                provider_id.to_owned(),
+                target_group_provider_type(&provider),
+            );
+        }
+        Ok(types)
+    }
+
+    /// 校验并解析同层同供应商类型同模型组内每个 Target 的 `config_mode`。
+    /// 显式声明为 `shared` 的同组成员必须拥有一致的超时、重试预算、冷却与思考映射控制；
+    /// 省略 `config_mode` 的旧调用方按存量与组内一致性安全推导，避免静默覆写或破坏兼容。
+    pub(super) async fn resolve_target_config_modes(
+        &self,
+        existing: &[TargetConfig],
+        proposed: &mut [CreateTarget],
+    ) -> anyhow::Result<()> {
+        let provider_types = self.resolve_provider_types(proposed).await?;
+        let mut groups: BTreeMap<(bool, i32, String, String), Vec<usize>> = BTreeMap::new();
+        for (index, target) in proposed.iter().enumerate() {
+            let provider_type = provider_types
+                .get(target.provider_id.trim())
+                .cloned()
+                .unwrap_or_default();
+            let key = (
+                target.enabled,
+                target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                provider_type,
+                target.model.trim().to_owned(),
+            );
+            groups.entry(key).or_default().push(index);
+        }
+
+        for ((enabled, priority, provider_type, model), indices) in groups {
+            let profiles: Vec<EffectiveTargetProfile> = indices
+                .iter()
+                .map(|&idx| effective_create_target_profile(&proposed[idx]))
+                .collect();
+
+            let explicit_shared: Vec<usize> = indices
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, _)| {
+                    (proposed[indices[pos]].config_mode == Some(TargetConfigMode::Shared))
+                        .then_some(pos)
+                })
+                .collect();
+
+            if explicit_shared.len() > 1 {
+                let anchor = &profiles[explicit_shared[0]];
+                if explicit_shared.iter().any(|&pos| &profiles[pos] != anchor) {
+                    return Err(coded_error(
+                        "TARGET_GROUP_CONFIG_CONFLICT",
+                        "Shared targets in the same model group must have identical timeout, retry budget, cooldown, and thinking controls",
+                        serde_json::json!({
+                            "model": model,
+                            "provider_type": provider_type,
+                            "enabled": enabled,
+                            "priority": priority,
+                        }),
+                    ));
+                }
+            }
+
+            let baseline = if let Some(&first_shared) = explicit_shared.first() {
+                Some(profiles[first_shared].clone())
+            } else {
+                // 仅在全部省略 config_mode 且存在多数一致配置（或全组一致）时作为共享基线。
+                let mut counts: Vec<(usize, usize)> = Vec::new();
+                for pos in 0..profiles.len() {
+                    if proposed[indices[pos]].config_mode == Some(TargetConfigMode::Custom) {
+                        continue;
+                    }
+                    if let Some((_, count)) = counts
+                        .iter_mut()
+                        .find(|(rep, _)| profiles[*rep] == profiles[pos])
+                    {
+                        *count += 1;
+                    } else {
+                        counts.push((pos, 1));
+                    }
+                }
+                if counts.len() == 1 {
+                    Some(profiles[counts[0].0].clone())
+                } else {
+                    counts
+                        .into_iter()
+                        .filter(|(_, count)| *count > 1)
+                        .max_by_key(|(_, count)| *count)
+                        .map(|(rep, _)| profiles[rep].clone())
+                }
+            };
+
+            for (pos, &idx) in indices.iter().enumerate() {
+                if proposed[idx].config_mode.is_some() {
+                    continue;
+                }
+                let previous = existing.iter().find(|current| {
+                    current.provider_id().as_str() == proposed[idx].provider_id.trim()
+                        && current.model().as_str() == proposed[idx].model.trim()
+                });
+                let resolved = if let Some(prev) = previous {
+                    let unchanged = effective_saved_target_profile(prev) == profiles[pos];
+                    if unchanged && prev.config_mode == TargetConfigMode::Custom {
+                        TargetConfigMode::Custom
+                    } else if baseline.as_ref().is_some_and(|base| base == &profiles[pos]) {
+                        TargetConfigMode::Shared
+                    } else {
+                        TargetConfigMode::Custom
+                    }
+                } else if baseline.as_ref().is_some_and(|base| base == &profiles[pos]) {
+                    TargetConfigMode::Shared
+                } else {
+                    TargetConfigMode::Custom
+                };
+                proposed[idx].config_mode = Some(resolved);
+            }
         }
         Ok(())
     }
@@ -140,6 +370,40 @@ impl RouteModule<'_> {
             .await
     }
 
+    pub(crate) async fn reset_group_thinking_mapping(
+        &self,
+        route_id: &str,
+        input: TargetGroupThinkingResetInput,
+    ) -> anyhow::Result<RouteConfig> {
+        self.replace_group_generated_thinking_rows(
+            route_id,
+            input.enabled,
+            input.priority,
+            &input.model,
+            input.provider_type.as_deref(),
+            Some(input.level),
+            input.include_custom,
+        )
+        .await
+    }
+
+    pub(crate) async fn regenerate_group_thinking_map(
+        &self,
+        route_id: &str,
+        input: TargetGroupThinkingRegenerateInput,
+    ) -> anyhow::Result<RouteConfig> {
+        self.replace_group_generated_thinking_rows(
+            route_id,
+            input.enabled,
+            input.priority,
+            &input.model,
+            input.provider_type.as_deref(),
+            None,
+            input.include_custom,
+        )
+        .await
+    }
+
     pub(super) async fn replace_generated_thinking_rows(
         &self,
         route_id: &str,
@@ -164,14 +428,14 @@ impl RouteModule<'_> {
         let mut generated = generate_thinking_level_map(&provider_model.metadata);
         hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
         let mut targets = route_targets_for_update(&route);
-        let edited = targets
-            .iter_mut()
-            .find(|candidate| {
+        let edited_index = targets
+            .iter()
+            .position(|candidate| {
                 candidate.provider_id == target.provider_id().as_str()
                     && candidate.model == target.model().as_str()
             })
             .expect("target was loaded from this Route");
-        for row in &mut edited.thinking_level_map {
+        for row in &mut targets[edited_index].thinking_level_map {
             if only_level.is_none_or(|level| row.level == level) {
                 *row = generated
                     .iter()
@@ -180,7 +444,167 @@ impl RouteModule<'_> {
                     .expect("generated map contains every Thinking Level");
             }
         }
+        // 单目标重置/重新生成若导致其配置偏离同组其他共享成员，自动转为独立配置，保持共享组不变量。
+        if targets[edited_index].config_mode == Some(TargetConfigMode::Shared) {
+            let edited_profile = effective_create_target_profile(&targets[edited_index]);
+            let edited_provider_type = target_group_provider_type(&provider);
+            let group_key = (
+                targets[edited_index].enabled,
+                targets[edited_index]
+                    .priority
+                    .unwrap_or(DEFAULT_TARGET_PRIORITY),
+                targets[edited_index].model.trim().to_owned(),
+            );
+            let mut conflicts_with_shared_peer = false;
+            for (idx, candidate) in targets.iter().enumerate() {
+                if idx == edited_index
+                    || candidate.config_mode != Some(TargetConfigMode::Shared)
+                    || (
+                        candidate.enabled,
+                        candidate.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                        candidate.model.trim(),
+                    ) != (group_key.0, group_key.1, group_key.2.as_str())
+                    || effective_create_target_profile(candidate) == edited_profile
+                {
+                    continue;
+                }
+                let candidate_provider = self.get_provider(candidate.provider_id.trim()).await?;
+                if target_group_provider_type(&candidate_provider) == edited_provider_type {
+                    conflicts_with_shared_peer = true;
+                    break;
+                }
+            }
+            if conflicts_with_shared_peer {
+                targets[edited_index].config_mode = Some(TargetConfigMode::Custom);
+            }
+        }
         self.ensure_thinking_controls_representable(&targets)
+            .await?;
+        self.change_record(
+            route_id,
+            UpdateRoute {
+                targets: Some(targets),
+                ..UpdateRoute::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_group_generated_thinking_rows(
+        &self,
+        route_id: &str,
+        enabled: bool,
+        priority: i32,
+        model: &str,
+        provider_type: Option<&str>,
+        only_level: Option<ThinkingLevel>,
+        include_custom: bool,
+    ) -> anyhow::Result<RouteConfig> {
+        let _guard = self.gw.route_media_mutation.lock().await;
+        let route = self.get(route_id).await?;
+        let model = normalize_model_id(model)?;
+        let provider_type = provider_type
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut targets = route_targets_for_update(&route);
+
+        let mut matched_indices = Vec::new();
+        for (idx, target) in route.targets.iter().enumerate() {
+            let in_scope = target.enabled == enabled
+                && target.priority == priority
+                && target.model().as_str() == model;
+            let selected = include_custom || target.config_mode == TargetConfigMode::Shared;
+            if !in_scope || !selected {
+                continue;
+            }
+            if let Some(expected_type) = provider_type {
+                let target_provider = self.get_provider(target.provider_id().as_str()).await?;
+                if target_group_provider_type(&target_provider) != expected_type {
+                    continue;
+                }
+            }
+            matched_indices.push(idx);
+        }
+        if matched_indices.is_empty() {
+            return Err(coded_error(
+                "TARGET_GROUP_NOT_FOUND",
+                "Target group not found",
+                serde_json::json!({
+                    "route_id": route_id,
+                    "enabled": enabled,
+                    "priority": priority,
+                    "model": model,
+                    "provider_type": provider_type,
+                }),
+            ));
+        }
+
+        let mut member_specs = Vec::with_capacity(matched_indices.len());
+        for &idx in &matched_indices {
+            let target = &route.targets[idx];
+            let provider = self.get_provider(target.provider_id().as_str()).await?;
+            let provider_model = self
+                .gw
+                .storage
+                .provider_models()
+                .find(target.provider_id().as_str(), target.model().as_str())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
+            let mut generated = generate_thinking_level_map(&provider_model.metadata);
+            hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
+            member_specs.push((idx, provider, provider_model.metadata, generated));
+        }
+
+        for level in ThinkingLevel::ALL {
+            if !only_level.is_none_or(|target_level| target_level == level) {
+                continue;
+            }
+            // 选择所有受影响成员都能共同写入的生成控制；若任一成员无法写入该档位，回退为 Hidden，
+            // 保证组内所有共享成员结果一致且不会在保存时触发不可表达错误。
+            let chosen_control = member_specs
+                .iter()
+                .filter_map(|(_, _, _, generated)| {
+                    generated
+                        .iter()
+                        .find(|row| row.level == level)
+                        .map(|row| &row.control)
+                })
+                .find(|control| {
+                    !matches!(
+                        control,
+                        stravia_runtime_contract::thinking::TargetThinkingControl::Hidden
+                    ) && member_specs.iter().all(|(_, provider, metadata, _)| {
+                        thinking_control_writable(provider, metadata, control)
+                    })
+                })
+                .cloned()
+                .unwrap_or(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden);
+
+            for (idx, _, _, generated) in &member_specs {
+                let own_generated = generated
+                    .iter()
+                    .find(|row| row.level == level)
+                    .expect("generated map contains every Thinking Level");
+                let source = if own_generated.control == chosen_control {
+                    ThinkingMappingSource::Generated
+                } else {
+                    ThinkingMappingSource::Overridden
+                };
+                if let Some(row) = targets[*idx]
+                    .thinking_level_map
+                    .iter_mut()
+                    .find(|row| row.level == level)
+                {
+                    row.control = chosen_control.clone();
+                    row.source = source;
+                }
+            }
+        }
+
+        self.ensure_thinking_controls_representable(&targets)
+            .await?;
+        self.resolve_target_config_modes(&route.targets, &mut targets)
             .await?;
         self.change_record(
             route_id,
@@ -199,9 +623,36 @@ pub(super) fn ensure_thinking_map_representable(
     metadata: &crate::provider_models::ProviderModelMetadata,
     map: &[crate::thinking::ThinkingLevelMapping],
 ) -> anyhow::Result<()> {
+    ensure_thinking_rows_representable(provider, model_id, metadata, map.iter())
+}
+
+/// 上游清单同步仅校验重算后的 Generated 行；已保存的 Overridden 行原样保留，
+/// 不得因上游收窄 `reasoning_efforts` 而阻塞整个 Provider 的模型同步（运行期
+/// 会自动跳过并 clamp，管理界面高亮提示管理员调整或重置）。
+pub(super) fn ensure_generated_thinking_map_representable(
+    provider: &crate::db::models::Provider,
+    model_id: &str,
+    metadata: &crate::provider_models::ProviderModelMetadata,
+    map: &[crate::thinking::ThinkingLevelMapping],
+) -> anyhow::Result<()> {
+    ensure_thinking_rows_representable(
+        provider,
+        model_id,
+        metadata,
+        map.iter()
+            .filter(|row| row.source == ThinkingMappingSource::Generated),
+    )
+}
+
+fn ensure_thinking_rows_representable<'a>(
+    provider: &crate::db::models::Provider,
+    model_id: &str,
+    metadata: &crate::provider_models::ProviderModelMetadata,
+    rows: impl IntoIterator<Item = &'a crate::thinking::ThinkingLevelMapping>,
+) -> anyhow::Result<()> {
     let mut levels = Vec::new();
     let mut controls = Vec::new();
-    for row in map {
+    for row in rows {
         if thinking_control_writable(provider, metadata, &row.control) {
             continue;
         }

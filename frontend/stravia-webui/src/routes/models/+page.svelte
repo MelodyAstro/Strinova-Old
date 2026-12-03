@@ -48,8 +48,6 @@ const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.mo
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
-const webSearchQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
-
 const mediaUnderstandingQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
@@ -179,8 +177,6 @@ function getModelRowId(model: Route): string {
 const routeDependenciesUnavailable = $derived(
   apiKeysQuery.isPending ||
     apiKeysQuery.isError ||
-    webSearchQuery.isPending ||
-    webSearchQuery.isError ||
     mediaUnderstandingQuery.isPending ||
     mediaUnderstandingQuery.isError,
 )
@@ -189,13 +185,7 @@ const deleteApiKeyReferences = $derived(
   deleteTarget ? apiKeys.filter((apiKey) => apiKey.model_ids.includes(deleteTarget!.id)) : [],
 )
 
-const deletesWebSearchRoute = $derived(
-  Boolean(
-    deleteTarget &&
-    (deleteTarget.web_search_bound ||
-      (webSearchQuery.data?.backend?.kind === 'local' && webSearchQuery.data.backend.model_id === deleteTarget.id)),
-  ),
-)
+const deletesWebSearchRoute = $derived(Boolean(deleteTarget?.web_search_bound))
 const deletesImageUnderstandingRoute = $derived(
   Boolean(deleteTarget && mediaUnderstandingQuery.data?.image.model_id === deleteTarget.id),
 )
@@ -288,10 +278,11 @@ async function deleteModel(): Promise<void> {
         </DropdownMenu.Item>
       </DropdownMenu.Group>
       <DropdownMenu.Separator />
-      <DropdownMenu.Group
-        ><DropdownMenu.Item variant="destructive" onSelect={() => askDelete(model)}
-          >{m.models_delete_model()}</DropdownMenu.Item
-        ></DropdownMenu.Group>
+      <DropdownMenu.Group>
+        <DropdownMenu.Item variant="destructive" onSelect={() => askDelete(model)}>
+          {m.models_delete_model()}
+        </DropdownMenu.Item>
+      </DropdownMenu.Group>
     </DropdownMenu.Content>
   </DropdownMenu.Root>
 {/snippet}
@@ -325,13 +316,16 @@ async function deleteModel(): Promise<void> {
   {@const text = formatRouteDestinations(summary)}
   <div class="min-w-0">
     <span
-      class={cn('block truncate', !summary.preferred && 'text-warning', !model.is_enabled && 'text-muted-foreground')}
-      >{text.primary}</span>
+      class={cn('block truncate', !summary.preferred && 'text-warning', !model.is_enabled && 'text-muted-foreground')}>
+      {text.primary}
+    </span>
     {#if text.details.length > 0}
       <span class="block truncate text-xs text-muted-foreground">
         {#each text.details as detail, index (detail.text)}
           {#if index > 0}<span aria-hidden="true"> · </span>{/if}<span
-            class={cn(detail.tone === 'warning' && 'text-warning')}>{detail.text}</span>
+            class={cn(detail.tone === 'warning' && 'text-warning')}>
+            {detail.text}
+          </span>
         {/each}
       </span>
     {/if}
@@ -412,6 +406,7 @@ async function deleteModel(): Promise<void> {
           stripedRows
           sortMode="multiple"
           resizableColumns
+          stateKey="stravia:models:table-v1"
           onRowClick={handleModelTableRowClick} />
       </div>
       <div class="route-mobile-list">
@@ -425,8 +420,9 @@ async function deleteModel(): Promise<void> {
         {#each visibleModels as model (model.id)}
           <div class="route-mobile-row">
             <div class="min-w-0">
-              <a class="block truncate font-medium" href={resolve(`models/${encodeURIComponent(model.model_id)}`)}
-                >{effectiveModelDisplayName(model)}</a>
+              <a class="block truncate font-medium" href={resolve(`models/${encodeURIComponent(model.model_id)}`)}>
+                {effectiveModelDisplayName(model)}
+              </a>
 
               <TechnicalValue value={model.model_id} copyable />
               <dl class="mt-1 flex min-w-0 items-start gap-1.5">
@@ -507,7 +503,9 @@ async function deleteModel(): Promise<void> {
       <AlertDialog.Action
         variant="destructive"
         disabled={routeDependenciesUnavailable}
-        onclick={() => void deleteModel()}>{m.models_delete_model_label()}</AlertDialog.Action>
+        onclick={() => void deleteModel()}>
+        {m.models_delete_model_label()}
+      </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>

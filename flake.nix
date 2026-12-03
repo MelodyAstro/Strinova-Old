@@ -1,6 +1,13 @@
 {
   description = "Stravia Server and NixOS service";
 
+  nixConfig = {
+    extra-substituters = [ "https://stravia-platform.cachix.org" ];
+    extra-trusted-public-keys = [
+      "stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/8edc0c72e3a38faf5434e40d1f19431125fe4b30";
     crane.url = "github:ipetkov/crane/692f7e9ef2ece8125b466f66f2af532b3edaed0d";
@@ -46,16 +53,23 @@
           bun2nix = generatorFor system;
           bun = pkgs.bun;
         };
+      winVmFor = system: import ./nix/win-vm { pkgs = packagesFor system; };
     in
     {
       packages = forAllSystems (
         system:
         let
+          pkgs = packagesFor system;
           server = serverFor system;
+          winVm = winVmFor system;
         in
         {
           stravia-server = server;
           default = server;
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          windows-e2e-image = winVm.image;
+          windows-e2e-runner = winVm.runner;
         }
       );
 
@@ -78,6 +92,13 @@
             type = "app";
             program = pkgs.lib.getExe updateBunDeps;
             meta.description = "Regenerate Stravia's fixed Bun dependency sources";
+          };
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          windows-e2e = {
+            type = "app";
+            program = pkgs.lib.getExe (winVmFor system).runner;
+            meta.description = "Run Stravia Windows Desktop E2E in an ephemeral KVM overlay";
           };
         }
       );

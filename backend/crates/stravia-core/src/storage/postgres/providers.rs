@@ -41,7 +41,7 @@ impl ProviderStore for PostgresProviderStore {
             anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
         }
         sqlx::query(
-    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, use_proxy) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(&id)
             .bind(input.name.trim())
@@ -56,7 +56,7 @@ impl ProviderStore for PostgresProviderStore {
             .bind(input.adapter_credentials)
             .bind(input.vendor_options)
             .bind(input.auth_mode)
-            .bind(input.use_proxy)
+            .bind(input.proxy_mode)
             .execute(&self.pool)
             .await?;
         self.get(&id)
@@ -65,10 +65,14 @@ impl ProviderStore for PostgresProviderStore {
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
-        let current = self
-            .get(id)
-            .await?
-            .context("provider not found for update")?;
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_as::<_, Provider>(sqlx::AssertSqlSafe(provider_select(Some(
+            "WHERE id = $1 FOR UPDATE",
+        ))))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("provider not found for update")?;
         // ADR-0073：黑名单字段之外的写入视为新凭据证据，恢复 ok。不能无条件
         // 回写 credential_status——并发 mark 可能在本 UPDATE 之间落库。
         let reset_credential_status =
@@ -115,11 +119,11 @@ impl ProviderStore for PostgresProviderStore {
         if !is_valid_provider_auth_mode(&auth_mode) {
             anyhow::bail!("unsupported provider auth_mode: {}", auth_mode);
         }
-        let use_proxy = input.use_proxy.unwrap_or(current.use_proxy);
+        let proxy_mode = input.proxy_mode.unwrap_or(current.proxy_mode);
         let is_enabled = input.is_enabled.unwrap_or(current.is_enabled);
 
         sqlx::query(
-    "UPDATE providers SET name=$1, vendor=$2, protocol=$3, base_url=$4, preset_key=$5, channel=$6, models_source=$7, static_models=$8, api_key=$9, adapter_credentials=$10, vendor_options=$11, auth_mode=$12, use_proxy=$13, is_enabled=$14, updated_at=CURRENT_TIMESTAMP, revision=revision+1, credential_status = CASE WHEN $15 THEN 'ok' ELSE credential_status END, credential_invalid_at = CASE WHEN $16 THEN NULL ELSE credential_invalid_at END WHERE id=$17",
+    "UPDATE providers SET name=$1, vendor=$2, protocol=$3, base_url=$4, preset_key=$5, channel=$6, models_source=$7, static_models=$8, api_key=$9, adapter_credentials=$10, vendor_options=$11, auth_mode=$12, proxy_mode=$13, is_enabled=$14, updated_at=CURRENT_TIMESTAMP, revision=revision+1, credential_status = CASE WHEN $15 THEN 'ok' ELSE credential_status END, credential_invalid_at = CASE WHEN $16 THEN NULL ELSE credential_invalid_at END WHERE id=$17",
             )
             .bind(name.trim())
             .bind(vendor)
@@ -133,13 +137,14 @@ impl ProviderStore for PostgresProviderStore {
             .bind(adapter_credentials)
             .bind(vendor_options)
             .bind(auth_mode)
-            .bind(use_proxy)
+            .bind(proxy_mode)
             .bind(is_enabled)
             .bind(reset_credential_status)
             .bind(reset_credential_status)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         self.get(id).await?.context("provider missing after update")
     }
 
@@ -152,6 +157,10 @@ impl ProviderStore for PostgresProviderStore {
         let mut tx = self.pool.begin().await?;
         // Serialize provider removal with atomic journal root and lifecycle updates.
         sqlx::query("SELECT pg_advisory_xact_lock(7342179085017261)")
+            .execute(&mut *tx)
+            .await?;
+        // 与 apply_reconciliation / restore 保持同一锁序：先锁 models/model_backends，再锁 providers。
+        sqlx::query("LOCK TABLE models, model_backends IN SHARE ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
         sqlx::query_scalar::<_, String>("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
@@ -251,7 +260,25 @@ impl ProviderStore for PostgresProviderStore {
         result: ProviderConnectionCheckWrite,
     ) -> anyhow::Result<bool> {
         // ADR-0073：只有本次检查实际验证了凭据，成功才构成恢复证据；
-        // 条件写保证迟到的检查不能覆盖更新的凭据/配置代际。
+        // 在事务内锁定 provider 与 OAuth 凭据行，防止与 OAuth 刷新/替换并发交叉。
+        let mut tx = self.pool.begin().await?;
+        let provider_revision: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM providers WHERE id = $1 FOR UPDATE")
+                .bind(provider_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if provider_revision != Some(expected.provider_revision) {
+            return Ok(false);
+        }
+        let oauth_version: Option<i32> = sqlx::query_scalar(
+            "SELECT status_version FROM provider_oauth_credentials WHERE provider_id = $1 FOR UPDATE",
+        )
+        .bind(provider_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if oauth_version != expected.oauth_status_version {
+            return Ok(false);
+        }
         let updated = sqlx::query(
             "UPDATE providers
      SET last_test_success = $1,
@@ -259,13 +286,7 @@ impl ProviderStore for PostgresProviderStore {
          credential_status = CASE WHEN $2 AND $3 THEN 'ok' ELSE credential_status END,
          credential_invalid_at = CASE WHEN $4 AND $5 THEN NULL ELSE credential_invalid_at END,
          revision = revision + 1
-     WHERE id = $6
-       AND revision = $7
-       AND (($8::integer IS NULL AND NOT EXISTS (
-               SELECT 1 FROM provider_oauth_credentials WHERE provider_id = providers.id))
-            OR ($9::integer IS NOT NULL AND EXISTS (
-               SELECT 1 FROM provider_oauth_credentials
-               WHERE provider_id = providers.id AND status_version = $10)))",
+     WHERE id = $6",
         )
         .bind(result.success)
         .bind(result.success)
@@ -273,12 +294,9 @@ impl ProviderStore for PostgresProviderStore {
         .bind(result.success)
         .bind(result.credentials_verified)
         .bind(provider_id)
-        .bind(expected.provider_revision)
-        .bind(expected.oauth_status_version)
-        .bind(expected.oauth_status_version)
-        .bind(expected.oauth_status_version.unwrap_or(0))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(updated.rows_affected() == 1)
     }
 
@@ -383,26 +401,36 @@ impl ProviderStore for PostgresProviderStore {
         id: &str,
         expected: ProviderCredentialVersion,
     ) -> anyhow::Result<bool> {
-        // 条件写：凭据代际（providers.revision + OAuth status_version）未变
-        // 才把拒绝证据归到当前凭据上，否则放弃标记。
+        // 条件写：事务内锁定 provider 与 OAuth 凭据行，校验代际未变才标记失效。
+        let mut tx = self.pool.begin().await?;
+        let provider_revision: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM providers WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if provider_revision != Some(expected.provider_revision) {
+            return Ok(false);
+        }
+        let oauth_version: Option<i32> = sqlx::query_scalar(
+            "SELECT status_version FROM provider_oauth_credentials WHERE provider_id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if oauth_version != expected.oauth_status_version {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE providers
      SET credential_status = 'invalid',
          credential_invalid_at = COALESCE(credential_invalid_at, CURRENT_TIMESTAMP),
          revision = revision + 1
-     WHERE id = $1
-       AND revision = $2
-       AND (($3::int IS NULL AND NOT EXISTS (
-               SELECT 1 FROM provider_oauth_credentials WHERE provider_id = providers.id))
-            OR ($3::int IS NOT NULL AND EXISTS (
-               SELECT 1 FROM provider_oauth_credentials
-               WHERE provider_id = providers.id AND status_version = $3)))",
+     WHERE id = $1",
         )
         .bind(id)
-        .bind(expected.provider_revision)
-        .bind(expected.oauth_status_version)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -473,34 +501,30 @@ async fn load_cost_bases(
 
 #[cfg(test)]
 mod tests {
-    use sqlx::postgres::PgPoolOptions;
-
     use super::*;
     use crate::db::models::{ProviderCredentialVersion, UpsertOAuthCredential};
     use crate::storage::postgres::oauth::PostgresOAuthCredentialStore;
     use crate::storage::traits::OAuthCredentialStore;
 
-    async fn store() -> anyhow::Result<Option<(sqlx::PgPool, String, PostgresProviderStore)>> {
+    async fn store() -> anyhow::Result<
+        Option<(
+            crate::test_support::IsolatedPostgresSchema,
+            PostgresProviderStore,
+        )>,
+    > {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("skip PostgreSQL provider credential verification: DB_URL is not set");
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_provider_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_provider_test",
+            1,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         Ok(Some((
-            admin,
-            schema,
+            isolated,
             PostgresProviderStore {
                 plugin_store: PluginStore::postgres(pool.clone()),
                 pool,
@@ -510,11 +534,10 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_refresh_recovery_storage_contract() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "oauth-recovery").await?;
             let oauth = PostgresOAuthCredentialStore {
                 pool: store.pool.clone(),
@@ -526,17 +549,16 @@ mod tests {
             .await
         }
         .await;
-        cleanup(admin, schema, &store).await?;
+        cleanup(isolated, store).await?;
         result
     }
 
     #[tokio::test]
     async fn allowance_suspension_storage_contract() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "allowance").await?;
             let oauth = PostgresOAuthCredentialStore {
                 pool: store.pool.clone(),
@@ -545,21 +567,16 @@ mod tests {
                 .await
         }
         .await;
-        cleanup(admin, schema, &store).await?;
+        cleanup(isolated, store).await?;
         result
     }
 
     async fn cleanup(
-        admin: sqlx::PgPool,
-        schema: String,
-        store: &PostgresProviderStore,
+        isolated: crate::test_support::IsolatedPostgresSchema,
+        store: PostgresProviderStore,
     ) -> anyhow::Result<()> {
-        store.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(())
+        drop(store);
+        isolated.close().await
     }
 
     async fn create_provider(
@@ -580,18 +597,17 @@ mod tests {
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
                 auth_mode: "apikey".into(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             })
             .await
     }
 
     #[tokio::test]
     async fn postgres_credential_invalid_lifecycle() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "p1").await?;
 
             // 代际不匹配 → 不标记
@@ -783,7 +799,7 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         }
         .await;
-        let cleanup = cleanup(admin, schema, &store).await;
+        let cleanup = cleanup(isolated, store).await;
         result?;
         cleanup?;
         Ok(())

@@ -696,6 +696,7 @@ async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: Some(model_ids),
                     spend_limit: None,
                 },
@@ -711,6 +712,7 @@ async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids,
                 spend_limit: None,
             })
@@ -742,6 +744,7 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },
@@ -890,7 +893,7 @@ async fn create_test_provider_with_model(
                 value: "test-key".into(),
             },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("test Provider");
@@ -1335,7 +1338,7 @@ async fn configure_route_with_protocol(
                     value: "test-key".into(),
                 },
                 vendor_options,
-                use_proxy: false,
+                proxy_mode: "none".into(),
             })
             .await
             .expect("create provider");
@@ -1363,6 +1366,7 @@ async fn configure_route_with_protocol(
             first_token_timeout_ms: None,
             target_retry_budget: Some(0),
             target_cooldown_ms: None,
+            config_mode: None,
             thinking_level_map: if protocol == "anthropic-messages" {
                 use crate::thinking::{ThinkingLevelMapping, ThinkingMappingSource};
                 use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
@@ -1435,6 +1439,7 @@ async fn set_target_retry_budget(gateway: &Gateway, model: &str, budget: i32) {
                             first_token_timeout_ms: Some(target.first_token_timeout_ms),
                             target_retry_budget: Some(budget),
                             target_cooldown_ms: Some(target.target_cooldown_ms),
+                            config_mode: None,
                             thinking_level_map: target.thinking_level_map,
                         })
                         .collect(),
@@ -1697,12 +1702,17 @@ impl stravia_runtime_contract::hook::PlatformTool for OrderedTool {
         &self,
         arguments: serde_json::Value,
         _context: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<serde_json::Value, stravia_runtime_contract::hook::PlatformToolError> {
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
         let index = arguments["index"].as_u64().ok_or_else(|| {
             stravia_runtime_contract::hook::PlatformToolError::new("missing index")
         })?;
         self.calls.lock().push(index);
-        Ok(serde_json::json!({ "index": index }))
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+            serde_json::json!({ "index": index }),
+        ))
     }
 }
 
@@ -1728,7 +1738,10 @@ impl stravia_runtime_contract::hook::PlatformTool for RetryingOrderedTool {
         &self,
         arguments: serde_json::Value,
         _context: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<serde_json::Value, stravia_runtime_contract::hook::PlatformToolError> {
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
         let index = arguments["index"].as_u64().ok_or_else(|| {
             stravia_runtime_contract::hook::PlatformToolError::new("missing index")
         })?;
@@ -1738,7 +1751,9 @@ impl stravia_runtime_contract::hook::PlatformTool for RetryingOrderedTool {
                 "first attempt failed",
             ));
         }
-        Ok(serde_json::json!({ "index": index }))
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+            serde_json::json!({ "index": index }),
+        ))
     }
 }
 
@@ -1827,7 +1842,10 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
         &self,
         _arguments: serde_json::Value,
         _context: stravia_runtime_contract::hook::ToolExecutionContext,
-    ) -> Result<serde_json::Value, stravia_runtime_contract::hook::PlatformToolError> {
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
         let access = self.access.upgrade().ok_or_else(|| {
             stravia_runtime_contract::hook::PlatformToolError::new("missing test fixture")
         })?;
@@ -1861,6 +1879,7 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids,
                     spend_limit: None,
                 },
@@ -1869,7 +1888,9 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
             .map_err(|error| {
                 stravia_runtime_contract::hook::PlatformToolError::new(error.to_string())
             })?;
-        Ok(serde_json::json!({ "mutated": true }))
+        Ok(stravia_runtime_contract::hook::PlatformToolOutput::ok(
+            serde_json::json!({ "mutated": true }),
+        ))
     }
 }
 
@@ -2032,6 +2053,7 @@ async fn assert_hidden_round_rechecks_access(
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model_id],
             spend_limit: None,
         })
@@ -4238,6 +4260,8 @@ impl stravia_runtime_contract::hook::HookSession for PostCommitFailureSession {
 
 #[cfg(test)]
 mod admission;
+#[cfg(test)]
+mod anthropic_web_search;
 #[cfg(test)]
 mod auth_hook;
 #[cfg(test)]

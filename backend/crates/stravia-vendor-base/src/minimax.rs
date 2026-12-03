@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, Usage};
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
     Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,
@@ -142,9 +142,7 @@ fn merge_models(
     for id in models {
         let edit = editable.contains(id);
         if let Some(model) = response.models.iter_mut().find(|m| m.id == *id) {
-            if !model.capabilities.iter().any(|c| c == "media_image") {
-                model.capabilities.push("media_image".into());
-            }
+            crate::add_media_image_capability(model);
             let modalities = model
                 .metadata
                 .entry("modalities".into())

@@ -46,8 +46,11 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .key
             .unwrap_or_else(|| format!("sk-{}", uuid::Uuid::new_v4().simple()));
         let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
+        let (allow_all_models, model_ids) =
+            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
-    "INSERT INTO api_keys (id, token, name, rpm_limit, spend_limit_nanos, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz)",
+    "INSERT INTO api_keys (id, token, name, rpm_limit, spend_limit_nanos, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at, allow_all_models) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz, $10)",
             )
             .bind(&id)
             .bind(&key)
@@ -58,57 +61,46 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .bind(input.transparent_injection_enabled)
             .bind(sqlx::types::Json(&input.transparent_injections))
             .bind(input.expires_at.as_deref().map(str::trim).unwrap_or(""))
-            .execute(&self.pool)
+            .bind(allow_all_models)
+            .execute(&mut *tx)
             .await?;
-        replace_api_key_models(&self.pool, &id, &input.model_ids).await?;
+        replace_api_key_models_tx(&mut tx, &id, &model_ids).await?;
+        tx.commit().await?;
         self.get(&id).await?.context("api key missing after create")
     }
 
     async fn update(&self, id: &str, input: UpdateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
-        let current =
-            sqlx::query_as::<_, ApiKey>(sqlx::AssertSqlSafe(api_key_select(Some("WHERE id = $1"))))
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?
-                .context("api key not found for update")?;
-        let name = input.name.unwrap_or(current.name);
-        let key = input.key.unwrap_or(current.token);
-        let rpm_limit = input.rpm_limit.unwrap_or(current.rpm_limit);
-        let is_enabled = input.is_enabled.unwrap_or(current.is_enabled);
-        let mcp_access_enabled = input
-            .mcp_access_enabled
-            .unwrap_or(current.mcp_access_enabled);
-        let transparent_injection_enabled = input
-            .transparent_injection_enabled
-            .unwrap_or(current.transparent_injection_enabled);
-        let transparent_injections = input
-            .transparent_injections
-            .unwrap_or(current.transparent_injections);
-        let expires_at = input.expires_at.or(current.expires_at);
-        let spend_limit_nanos = match input.spend_limit {
-            Some(value) => parse_spend_limit(value.as_deref())?,
-            None => current.spend_limit_nanos,
-        };
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_as::<_, ApiKey>(sqlx::AssertSqlSafe(api_key_select(Some(
+            "WHERE id = $1 FOR UPDATE",
+        ))))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("api key not found for update")?;
+        let merged = crate::storage::merge_api_key_update(current, input)?;
 
         sqlx::query(
-    "UPDATE api_keys SET token=$1, name=$2, rpm_limit=$3, spend_limit_nanos=$4, is_enabled=$5, mcp_access_enabled=$6, transparent_injection_enabled=$7, transparent_injections=$8, expires_at=NULLIF($9, '')::timestamptz, updated_at=CURRENT_TIMESTAMP WHERE id=$10",
+    "UPDATE api_keys SET token=$1, name=$2, rpm_limit=$3, spend_limit_nanos=$4, is_enabled=$5, mcp_access_enabled=$6, transparent_injection_enabled=$7, transparent_injections=$8, expires_at=NULLIF($9, '')::timestamptz, allow_all_models=$10, updated_at=CURRENT_TIMESTAMP WHERE id=$11",
             )
-            .bind(key)
-            .bind(name.trim())
-            .bind(rpm_limit)
-            .bind(spend_limit_nanos)
-            .bind(is_enabled)
-            .bind(mcp_access_enabled)
-            .bind(transparent_injection_enabled)
-            .bind(sqlx::types::Json(&transparent_injections))
-            .bind(expires_at.as_deref().map(str::trim).unwrap_or(""))
+            .bind(&merged.token)
+            .bind(merged.name.trim())
+            .bind(merged.rpm_limit)
+            .bind(merged.spend_limit_nanos)
+            .bind(merged.is_enabled)
+            .bind(merged.mcp_access_enabled)
+            .bind(merged.transparent_injection_enabled)
+            .bind(sqlx::types::Json(&merged.transparent_injections))
+            .bind(merged.expires_at.as_deref().map(str::trim).unwrap_or(""))
+            .bind(merged.allow_all_models)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
-        if let Some(model_ids) = input.model_ids {
-            replace_api_key_models(&self.pool, id, &model_ids).await?;
+        if let Some(model_ids) = merged.model_ids.as_deref() {
+            replace_api_key_models_tx(&mut tx, id, model_ids).await?;
         }
+        tx.commit().await?;
         self.get(id).await?.context("api key missing after update")
     }
 
@@ -178,8 +170,9 @@ impl AuthAccessStore for PostgresAuthAccessStore {
         Option<i64>,
         bool,
         sqlx::types::Json<TransparentInjectionSet>,
+        bool,
             ),
-            >("SELECT id, name, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections FROM api_keys WHERE token = $1")
+            >("SELECT id, name, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections, allow_all_models FROM api_keys WHERE token = $1")
             .bind(raw_key)
             .fetch_optional(&self.pool)
             .await?;
@@ -194,6 +187,7 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 spend_limit_nanos,
                 transparent_injection_enabled,
                 transparent_injections,
+                allow_all_models,
             )| ApiKeyAccessRecord {
                 id,
                 name,
@@ -203,6 +197,7 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 spend_limit_nanos,
                 transparent_injection_enabled,
                 transparent_injections: transparent_injections.into_inner(),
+                allow_all_models,
             },
         ))
     }
@@ -219,9 +214,10 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 Option<i64>,
                 bool,
                 sqlx::types::Json<TransparentInjectionSet>,
+                bool,
             ),
         >(
-            "SELECT id, name, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections FROM api_keys WHERE id = $1",
+            "SELECT id, name, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections, allow_all_models FROM api_keys WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -236,6 +232,7 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 spend_limit_nanos,
                 transparent_injection_enabled,
                 transparent_injections,
+                allow_all_models,
             )| ApiKeyAccessRecord {
                 id,
                 name,
@@ -245,20 +242,23 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 spend_limit_nanos,
                 transparent_injection_enabled,
                 transparent_injections: transparent_injections.into_inner(),
+                allow_all_models,
             },
         ))
     }
 
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool> {
         sqlx::query_scalar::<_, bool>(
-            "SELECT
-        EXISTS (SELECT 1 FROM api_keys WHERE id = $1)
-        AND (
-            NOT EXISTS (SELECT 1 FROM api_key_models WHERE api_key_id = $1)
-            OR EXISTS (
-                SELECT 1 FROM api_key_models WHERE api_key_id = $1 AND model_id = $2
-            )
-        )",
+            "SELECT EXISTS (
+        SELECT 1 FROM api_keys
+        WHERE id = $1
+          AND (
+              allow_all_models = TRUE
+              OR EXISTS (
+                  SELECT 1 FROM api_key_models WHERE api_key_id = $1 AND model_id = $2
+              )
+          )
+    )",
         )
         .bind(api_key_id)
         .bind(model_id)
@@ -284,28 +284,26 @@ pub(super) async fn list_api_key_model_ids(
     .await?)
 }
 
-pub(super) async fn replace_api_key_models(
-    pool: &Pool<Postgres>,
+async fn replace_api_key_models_tx(
+    tx: &mut sqlx::PgConnection<'_>,
     api_key_id: &str,
     model_ids: &[String],
 ) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM api_key_models WHERE api_key_id = $1")
         .bind(api_key_id)
         .execute(&mut *tx)
         .await?;
 
-    for model_id in model_ids.iter().filter(|id| !id.trim().is_empty()) {
+    for model_id in crate::storage::normalized_api_key_model_ids(model_ids) {
         sqlx::query(
             "INSERT INTO api_key_models (api_key_id, model_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
         .bind(api_key_id)
-        .bind(model_id.trim())
+        .bind(model_id)
         .execute(&mut *tx)
         .await?;
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -376,4 +374,118 @@ async fn load_all_api_key_spends(
             },
         )
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_api_key_model_scope_persists_empty_restricted_allowlist() -> anyhow::Result<()>
+    {
+        let Ok(url) = std::env::var("DB_URL") else {
+            eprintln!("skip PostgreSQL api key verification: DB_URL is not set");
+            return Ok(());
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        let schema = format!("stravia_api_key_test_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await?;
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await?;
+
+        let result = async {
+            crate::migrations::migrate_postgres(&pool, None).await?;
+            let keys = PostgresApiKeyStore { pool: pool.clone() };
+            let auth = PostgresAuthAccessStore { pool: pool.clone() };
+
+            let zero = keys
+                .create(CreateApiKey {
+                    key: None,
+                    name: "pg-zero-models".into(),
+                    rpm_limit: None,
+                    spend_limit: None,
+                    expires_at: None,
+                    mcp_access_enabled: false,
+                    transparent_injection_enabled: false,
+                    transparent_injections: Default::default(),
+                    allow_all_models: Some(false),
+                    model_ids: Vec::new(),
+                })
+                .await?;
+            assert!(!zero.allow_all_models);
+            assert!(zero.model_ids.is_empty());
+            assert!(
+                !auth
+                    .find_api_key(&zero.token)
+                    .await?
+                    .expect("record")
+                    .allow_all_models
+            );
+            assert!(!auth.model_access_allowed(&zero.id, "any-route").await?);
+
+            let widened = keys
+                .update(
+                    &zero.id,
+                    UpdateApiKey {
+                        key: None,
+                        name: None,
+                        rpm_limit: None,
+                        spend_limit: None,
+                        is_enabled: None,
+                        mcp_access_enabled: None,
+                        transparent_injection_enabled: None,
+                        transparent_injections: None,
+                        expires_at: None,
+                        allow_all_models: Some(true),
+                        model_ids: None,
+                    },
+                )
+                .await?;
+            assert!(widened.allow_all_models);
+            assert!(auth.model_access_allowed(&zero.id, "any-route").await?);
+
+            let narrowed = keys
+                .update(
+                    &zero.id,
+                    UpdateApiKey {
+                        key: None,
+                        name: None,
+                        rpm_limit: None,
+                        spend_limit: None,
+                        is_enabled: None,
+                        mcp_access_enabled: None,
+                        transparent_injection_enabled: None,
+                        transparent_injections: None,
+                        expires_at: None,
+                        allow_all_models: Some(false),
+                        model_ids: Some(Vec::new()),
+                    },
+                )
+                .await?;
+            assert!(!narrowed.allow_all_models);
+            assert!(narrowed.model_ids.is_empty());
+            assert!(!auth.model_access_allowed(&zero.id, "any-route").await?);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        pool.close().await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+        )))
+        .execute(&admin)
+        .await;
+        admin.close().await;
+        result
+    }
 }

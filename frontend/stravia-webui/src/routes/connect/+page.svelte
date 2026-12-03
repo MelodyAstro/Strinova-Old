@@ -4,7 +4,8 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { resolve } from '$app/paths'
-import { goto } from '$app/navigation'
+import { afterNavigate, goto, snapshot } from '$app/navigation'
+import { page } from '$app/state'
 import { untrack } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
 import { createQuery } from '@tanstack/svelte-query'
@@ -22,6 +23,8 @@ import { copyText } from '#lib/clipboard.js'
 import { applyConnectClient, asConnectClientApplyError, planConnectClient } from '#lib/connect-client-apply.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
+import { syncQueryParams } from '#lib/url-query-nav.js'
+import { parseEnumParam } from '#lib/url-query-state.js'
 import {
   apiKeyAllowsModel,
   apiKeyReadOnlyReason,
@@ -49,6 +52,21 @@ import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
+const CONNECT_TABS = ['cli', 'code', 'mcp'] as const
+type ConnectTab = (typeof CONNECT_TABS)[number]
+
+interface ConnectSnapshot {
+  codeLanguage: CodeLanguage
+  codeProtocol: GatewayProtocol
+  codeModelId: string
+  codeKeyId: string
+  cliToolId: CliToolId
+  cliKeyId: string
+  claudeModelIds: Record<keyof ClaudeModelMappings, string>
+  mcpKeyId: string
+  mcpSnippetFormat: 'json' | 'curl'
+}
+
 const emptyKey = 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
 const setup = getConnectSetup()
 const initial = untrack(() => setup.draft)
@@ -66,7 +84,12 @@ const extensions = ensureBuildExtensionsRegistered()
 const hasConnectMcpSlot = $derived(
   extensions.activeSlots(capabilities, 'connect:mcp-endpoints').some((item) => typeof item.component === 'function'),
 )
-let tab = $state<'cli' | 'code' | 'mcp'>(initial?.tab ?? 'cli')
+const currentUrl = $derived(page.shallow?.url ?? page.url)
+let initialTabOverride = $state<ConnectTab | undefined>(initial?.tab)
+let syncedInitialTab = false
+let tab = $derived<ConnectTab>(
+  initialTabOverride ?? parseEnumParam(currentUrl.searchParams, 'tab', CONNECT_TABS, 'cli'),
+)
 let codeLanguage = $state<CodeLanguage>(initial?.codeLanguage ?? 'python')
 let codeProtocol = $state<GatewayProtocol>(initial?.codeProtocol ?? 'openai-compatible')
 let codeModelId = $state(initial?.codeModelId ?? '')
@@ -79,6 +102,58 @@ let applyingClient = $state(false)
 let claudeModelIds = $state<Record<keyof ClaudeModelMappings, string>>(
   initial?.claudeModelIds ?? { defaultModel: '', haikuModel: '', sonnetModel: '', opusModel: '' },
 )
+
+afterNavigate(() => {
+  if (syncedInitialTab || !initialTabOverride) return
+  syncedInitialTab = true
+  const target = initialTabOverride
+  void syncQueryParams({ tab: target }, { defaults: { tab: 'cli' }, shallow: false }).finally(() => {
+    const syncedUrl = page.shallow?.url ?? page.url
+    if (
+      initialTabOverride === target &&
+      (syncedUrl.searchParams.get('tab') === target ||
+        (target === 'cli' && parseEnumParam(syncedUrl.searchParams, 'tab', CONNECT_TABS, 'cli') === 'cli'))
+    ) {
+      initialTabOverride = undefined
+    }
+  })
+})
+
+function selectTab(next: string): void {
+  if (!(CONNECT_TABS as readonly string[]).includes(next)) return
+  const target = next as ConnectTab
+  syncedInitialTab = true
+  initialTabOverride = undefined
+  tab = target
+  void syncQueryParams({ tab: target }, { defaults: { tab: 'cli' }, shallow: false })
+}
+
+snapshot<ConnectSnapshot>({
+  id: 'connect',
+  capture: () => ({
+    codeLanguage,
+    codeProtocol,
+    codeModelId,
+    codeKeyId,
+    cliToolId,
+    cliKeyId,
+    claudeModelIds: { ...claudeModelIds },
+    mcpKeyId,
+    mcpSnippetFormat,
+  }),
+  restore: (value) => {
+    if (initial) return
+    codeLanguage = value.codeLanguage
+    codeProtocol = value.codeProtocol
+    codeModelId = value.codeModelId
+    codeKeyId = value.codeKeyId
+    cliToolId = value.cliToolId
+    cliKeyId = value.cliKeyId
+    claudeModelIds = { ...value.claudeModelIds }
+    mcpKeyId = value.mcpKeyId
+    mcpSnippetFormat = value.mcpSnippetFormat
+  },
+})
 
 const models = $derived(
   sortLogicalModels(
@@ -105,9 +180,7 @@ const selectedCodeKey = $derived(
 const selectedCliKey = $derived(
   cliKeys.find((key) => key.id === cliKeyId) ?? (cliKeys.length === 1 ? cliKeys[0] : undefined),
 )
-const cliModels = $derived(
-  selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey.model_ids, model.id)) : [],
-)
+const cliModels = $derived(selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [])
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 const clientConfigModels = $derived(cliModels.map(defineClientModel))
@@ -271,14 +344,17 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
   <div class="flex flex-wrap gap-2">
     {#if selected}
       {#if apiKeys.length > 0}
-        <Button variant="ghost" size="sm" onclick={() => manageResource('/api-keys')}
-          >{m.connect_manage_api_keys()}</Button>
+        <Button variant="ghost" size="sm" onclick={() => manageResource('/api-keys')}>
+          {m.connect_manage_api_keys()}
+        </Button>
       {/if}
-      <Button variant="ghost" size="sm" onclick={() => manageResource('/api-keys', true)}
-        >{m.connect_create_an_api_key()}</Button>
+      <Button variant="ghost" size="sm" onclick={() => manageResource('/api-keys', true)}>
+        {m.connect_create_an_api_key()}
+      </Button>
     {:else}
-      <Button variant="outline" onclick={() => manageResource('/api-keys', true)}
-        >{m.connect_create_an_api_key()}</Button>
+      <Button variant="outline" onclick={() => manageResource('/api-keys', true)}>
+        {m.connect_create_an_api_key()}
+      </Button>
       {#if apiKeys.length > 0}
         <Button variant="ghost" onclick={() => manageResource('/api-keys')}>{m.connect_manage_api_keys()}</Button>
       {/if}
@@ -312,10 +388,11 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
           retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
       {/if}
 
-      <Tabs.Root bind:value={tab} class="min-h-0 flex-1">
+      <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 flex-1">
         <Tabs.List class="shrink-0" aria-label={m.connect_setup_format()}>
-          <Tabs.Trigger value="cli"
-            ><TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}</Tabs.Trigger>
+          <Tabs.Trigger value="cli">
+            <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
+          </Tabs.Trigger>
           <Tabs.Trigger value="code"><Code2Icon data-icon="inline-start" />{m.connect_code()}</Tabs.Trigger>
           <Tabs.Trigger value="mcp"><BlocksIcon data-icon="inline-start" />{m.connect_mcp_tab()}</Tabs.Trigger>
         </Tabs.List>
@@ -330,14 +407,16 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               <Field.FieldGroup>
                 <ConnectControlRow label={m.connect_client()} labelFor="cli-tool" hint={selectedTool.description()}>
                   <Select.Root type="single" bind:value={cliToolId}>
-                    <Select.Trigger id="cli-tool" class="w-full min-w-0"
-                      ><span class="truncate">{selectedTool.name}</span></Select.Trigger>
-                    <Select.Content
-                      ><Select.Group
-                        >{#each CLI_TOOLS as tool (tool.id)}<Select.Item value={tool.id} label={tool.name}
-                            >{tool.name}</Select.Item
-                          >{/each}</Select.Group
-                      ></Select.Content>
+                    <Select.Trigger id="cli-tool" class="w-full min-w-0">
+                      <span class="truncate">{selectedTool.name}</span>
+                    </Select.Trigger>
+                    <Select.Content>
+                      <Select.Group>
+                        {#each CLI_TOOLS as tool (tool.id)}<Select.Item value={tool.id} label={tool.name}>
+                            {tool.name}
+                          </Select.Item>{/each}
+                      </Select.Group>
+                    </Select.Content>
                   </Select.Root>
                 </ConnectControlRow>
                 <ConnectControlRow
@@ -355,18 +434,20 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       }
                     }
                     disabled={cliKeys.length === 0}>
-                    <Select.Trigger id="cli-key" class="w-full min-w-0"
-                      ><span class="truncate"
-                        >{selectedCliKey
+                    <Select.Trigger id="cli-key" class="w-full min-w-0">
+                      <span class="truncate">
+                        {selectedCliKey
                           ? `${selectedCliKey.name} · ${maskApiKey(selectedCliKey.key)}`
-                          : m.connect_select_api_key()}</span
-                      ></Select.Trigger>
-                    <Select.Content
-                      ><Select.Group
-                        >{#each cliKeys as key (key.id)}<Select.Item value={key.id} label={key.name}
-                            >{key.name} · {maskApiKey(key.key)}</Select.Item
-                          >{/each}</Select.Group
-                      ></Select.Content>
+                          : m.connect_select_api_key()}
+                      </span>
+                    </Select.Trigger>
+                    <Select.Content>
+                      <Select.Group>
+                        {#each cliKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
+                            {key.name} · {maskApiKey(key.key)}
+                          </Select.Item>{/each}
+                      </Select.Group>
+                    </Select.Content>
                   </Select.Root>
                   {#snippet below()}
                     {@render keyActions(selectedCliKey !== undefined)}
@@ -398,21 +479,23 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                     {#if isTauri}
                       <Button
                         onclick={() => void applySelectedClient()}
-                        disabled={!connectClientInput || !connectPlanQuery.data || applyingClient}
-                        >{#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
+                        disabled={!connectClientInput || !connectPlanQuery.data || applyingClient}>
+                        {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
                             data-icon="inline-start" />{/if}{applyingClient
                           ? m.connect_applying()
                           : cliToolId === 'chatgpt'
                             ? m.connect_apply_both()
-                            : m.connect_apply()}</Button>
+                            : m.connect_apply()}
+                      </Button>
                     {/if}
                     <Button
                       variant={isTauri ? 'outline' : 'default'}
                       onclick={copyGeneratedCliConfig}
-                      disabled={!generatedCliConfig}
-                      ><ClipboardCopyIcon data-icon="inline-start" />{cliToolId === 'chatgpt'
+                      disabled={!generatedCliConfig}>
+                      <ClipboardCopyIcon data-icon="inline-start" />{cliToolId === 'chatgpt'
                         ? m.connect_copy_both()
-                        : m.connect_copy_configuration()}</Button>
+                        : m.connect_copy_configuration()}
+                    </Button>
                   </div>
                   {#if cliToolId === 'chatgpt'}
                     <p class="text-sm">{m.connect_chatgpt_shared_config()}</p>
@@ -433,18 +516,18 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               {#if generatedCliConfig}
                 <pre class="route-code-plane min-h-96 flex-1">{generatedCliConfig}</pre>
               {:else if !connectPlanQuery.isError}
-                <Empty.Root class="min-h-72 border-y"
-                  ><Empty.Header
-                    >{#if models.length === 0}
+                <Empty.Root class="min-h-72 border-y">
+                  <Empty.Header>
+                    {#if models.length === 0}
                       <Empty.Title>{m.connect_add_model_first()}</Empty.Title>
-                      <Empty.Description
-                        >{m.connect_connect_model_service_add_model_generating_code()}</Empty.Description>
+                      <Empty.Description>
+                        {m.connect_connect_model_service_add_model_generating_code()}
+                      </Empty.Description>
                     {:else if cliKeys.length === 0}
                       <Empty.Title>{m.connect_no_eligible_key()}</Empty.Title>
-                      <Empty.Description
-                        >{apiKeys.length
-                          ? m.connect_no_eligible_key_description()
-                          : m.connect_create_key_description()}</Empty.Description>
+                      <Empty.Description>
+                        {apiKeys.length ? m.connect_no_eligible_key_description() : m.connect_create_key_description()}
+                      </Empty.Description>
                     {:else if !selectedCliKey}
                       <Empty.Title>{m.connect_select_api_key()}</Empty.Title>
                       <Empty.Description>{m.connect_select_api_key_client_description()}</Empty.Description>
@@ -456,10 +539,11 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       <Empty.Description>{m.connect_complete_model_mappings_description()}</Empty.Description>
                     {:else}
                       <Empty.Title>{m.connect_loading_global_config()}</Empty.Title>
-                    {/if}</Empty.Header
-                  >{#if models.length === 0}<Empty.Content
-                      ><Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button></Empty.Content
-                    >{/if}</Empty.Root>
+                    {/if}
+                  </Empty.Header>{#if models.length === 0}<Empty.Content>
+                      <Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button>
+                    </Empty.Content>{/if}
+                </Empty.Root>
               {/if}
             </section>
           </div>
@@ -478,17 +562,20 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   labelFor="code-protocol"
                   hint={codeProtocols.find((protocol) => protocol.id === codeProtocol)?.path}>
                   <Select.Root type="single" bind:value={codeProtocol}>
-                    <Select.Trigger id="code-protocol" class="w-full min-w-0"
-                      ><span class="truncate"
-                        >{codeProtocols.find((protocol) => protocol.id === codeProtocol)?.name}</span
-                      ></Select.Trigger>
-                    <Select.Content
-                      ><Select.Group
-                        >{#each codeProtocols as protocol (protocol.id)}<Select.Item
+                    <Select.Trigger id="code-protocol" class="w-full min-w-0">
+                      <span class="truncate">
+                        {codeProtocols.find((protocol) => protocol.id === codeProtocol)?.name}
+                      </span>
+                    </Select.Trigger>
+                    <Select.Content>
+                      <Select.Group>
+                        {#each codeProtocols as protocol (protocol.id)}<Select.Item
                             value={protocol.id}
-                            label={protocol.name}>{protocol.name}</Select.Item
-                          >{/each}</Select.Group
-                      ></Select.Content>
+                            label={protocol.name}>
+                            {protocol.name}
+                          </Select.Item>{/each}
+                      </Select.Group>
+                    </Select.Content>
                   </Select.Root>
                 </ConnectControlRow>
                 <ConnectControlRow label={m.common_model()} labelFor="code-model">
@@ -511,18 +598,20 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       }
                     }
                     disabled={codeKeys.length === 0}>
-                    <Select.Trigger id="code-key" class="w-full min-w-0"
-                      ><span class="truncate"
-                        >{selectedCodeKey
+                    <Select.Trigger id="code-key" class="w-full min-w-0">
+                      <span class="truncate">
+                        {selectedCodeKey
                           ? `${selectedCodeKey.name} · ${maskApiKey(selectedCodeKey.key)}`
-                          : m.connect_select_api_key()}</span
-                      ></Select.Trigger>
-                    <Select.Content
-                      ><Select.Group
-                        >{#each codeKeys as key (key.id)}<Select.Item value={key.id} label={key.name}
-                            >{key.name} · {maskApiKey(key.key)}</Select.Item
-                          >{/each}</Select.Group
-                      ></Select.Content>
+                          : m.connect_select_api_key()}
+                      </span>
+                    </Select.Trigger>
+                    <Select.Content>
+                      <Select.Group>
+                        {#each codeKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
+                            {key.name} · {maskApiKey(key.key)}
+                          </Select.Item>{/each}
+                      </Select.Group>
+                    </Select.Content>
                   </Select.Root>
                   {#snippet below()}
                     {#if !codeModel && models.length > 0}
@@ -541,18 +630,15 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 <h2 id="code-output-title" class="route-section-title">
                   {m.connect_generated_request()}
                 </h2>
-                <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey}
-                  ><ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}</Button>
+                <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey}>
+                  <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
+                </Button>
               </div>
               <Tabs.Root bind:value={codeLanguage} class="min-h-0 flex-1">
                 <Tabs.List class="shrink-0" aria-label={m.connect_code_language()}>
-                  {#each ['python', 'typescript', 'curl'] as language (language)}<Tabs.Trigger value={language}
-                      >{language === 'typescript'
-                        ? 'TypeScript'
-                        : language === 'python'
-                          ? 'Python'
-                          : 'cURL'}</Tabs.Trigger
-                    >{/each}
+                  {#each ['python', 'typescript', 'curl'] as language (language)}<Tabs.Trigger value={language}>
+                      {language === 'typescript' ? 'TypeScript' : language === 'python' ? 'Python' : 'cURL'}
+                    </Tabs.Trigger>{/each}
                 </Tabs.List>
                 <Tabs.Content value={codeLanguage} class="mt-3 min-h-0 data-active:flex data-active:flex-col">
                   {#if codeModel}
@@ -561,30 +647,33 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       <Alert.Root class="mt-3 shrink-0" variant="warning" role="status">
                         {#if codeKeys.length === 0}
                           <Alert.Title>{m.connect_no_eligible_key()}</Alert.Title>
-                          <Alert.Description
-                            >{apiKeys.length
+                          <Alert.Description>
+                            {apiKeys.length
                               ? m.connect_no_eligible_key_description()
-                              : m.connect_create_key_description()}</Alert.Description>
+                              : m.connect_create_key_description()}
+                          </Alert.Description>
                         {:else}
-                          <Alert.Description
-                            >{m.connect_select_api_key_using_sample_current_output_contains()}</Alert.Description>
+                          <Alert.Description>
+                            {m.connect_select_api_key_using_sample_current_output_contains()}
+                          </Alert.Description>
                         {/if}
                       </Alert.Root>
                     {/if}
                   {:else}
-                    <Empty.Root class="min-h-72 border-y"
-                      ><Empty.Header
-                        >{#if models.length}
+                    <Empty.Root class="min-h-72 border-y">
+                      <Empty.Header>
+                        {#if models.length}
                           <Empty.Title>{m.common_select_model()}</Empty.Title>
                         {:else}
                           <Empty.Title>{m.connect_add_model_first()}</Empty.Title>
-                          <Empty.Description
-                            >{m.connect_connect_model_service_add_model_generating_code()}</Empty.Description>
-                        {/if}</Empty.Header
-                      >{#if models.length === 0}<Empty.Content
-                          ><Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button
-                          ></Empty.Content
-                        >{/if}</Empty.Root>
+                          <Empty.Description>
+                            {m.connect_connect_model_service_add_model_generating_code()}
+                          </Empty.Description>
+                        {/if}
+                      </Empty.Header>{#if models.length === 0}<Empty.Content>
+                          <Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button>
+                        </Empty.Content>{/if}
+                    </Empty.Root>
                   {/if}
                 </Tabs.Content>
               </Tabs.Root>

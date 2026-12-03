@@ -209,7 +209,7 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
             },
             credential: ProviderCredentialInput::ApiKey { value: "local-provider-key".into() },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         }).await.unwrap();
         admin.create_manual_provider_model(&provider.id, "upstream-model", CreateManualProviderModel {
             metadata: json!({"id":"upstream-model","name":"upstream-model","modalities":{"input":["text"],"output":["text"]}}),
@@ -224,13 +224,14 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        config_mode: None,
                         thinking_level_map: Vec::new(),
                     }],
             billing: None,
         default_thinking_level: None, }).await.unwrap();
         let key = admin.create_api_key(CreateApiKey { key: None, name: "local publication client".into(), rpm_limit: None, expires_at: None, mcp_access_enabled: false, transparent_injection_enabled: false,
             spend_limit: None,
-        transparent_injections: Default::default(), model_ids: vec![route.id.into()], }).await.unwrap();
+        transparent_injections: Default::default(), allow_all_models: None, model_ids: vec![route.id.into()], }).await.unwrap();
         let mut connection = gateway._sqlite_pool.as_ref().unwrap().begin_write().await.unwrap();
         sqlx::query("CREATE TRIGGER deny_native_publication BEFORE INSERT ON native_compactions BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END")
             .execute(&mut *connection).await.unwrap();
@@ -419,7 +420,7 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
             },
             credential: ProviderCredentialInput::ApiKey { value: "local-provider-key".into() },
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         }).await.unwrap();
         admin.create_manual_provider_model(&provider.id, "upstream-model", CreateManualProviderModel {
             metadata: json!({"id":"upstream-model","name":"upstream-model","modalities":{"input":["text"],"output":["text"]}}),
@@ -436,6 +437,7 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        config_mode: None,
                         thinking_level_map: Vec::new(),
                     }],
             billing: None,
@@ -446,6 +448,7 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
         transparent_injection_enabled: false,
         transparent_injections: Default::default(),
             spend_limit: None,
+        allow_all_models: None,
         model_ids: vec![route.id.into()], }).await.unwrap();
         let principal = Principal::new(key.id.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -835,7 +838,7 @@ impl Harness {
                     value: "local-provider-key".into(),
                 },
                 vendor_options: Default::default(),
-                use_proxy: false,
+                proxy_mode: "none".into(),
             })
             .await
             .unwrap();
@@ -864,6 +867,7 @@ impl Harness {
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 }],
                 billing: None,
@@ -881,6 +885,7 @@ impl Harness {
                 transparent_injection_enabled: false,
                 spend_limit: None,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: vec![route.id.into()],
             })
             .await

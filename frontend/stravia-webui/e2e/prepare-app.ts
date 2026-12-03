@@ -196,13 +196,14 @@ const settingValues: Record<string, string> = {
     s3: null,
   }),
   log_retention_days: '7',
-  outbound_proxy: JSON.stringify({ url: '', bypass: '', force_http1: false }),
-  update_use_proxy: 'false',
+  outbound_proxy: JSON.stringify({ proxies: [] }),
+  update_proxy_mode: 'none',
 }
 
 export async function prepareApp(page: Page): Promise<void> {
   let updateStatus: UpdateStatus = {
     current_version: '0.1.5',
+    channel: 'release',
     check_status: 'up-to-date',
     last_success_at: '2026-09-05T00:00:00Z',
     last_failure: null,
@@ -249,6 +250,33 @@ export async function prepareApp(page: Page): Promise<void> {
       await route.fulfill({ json: { data: updateStatus } })
       return
     }
+    if (path === '/updates/notes') {
+      await route.fulfill({
+        json: {
+          data: {
+            current_version: updateStatus.current_version,
+            target_version: updateStatus.available_update?.version ?? null,
+            channel: updateStatus.channel,
+            entries: [],
+          },
+        },
+      })
+      return
+    }
+    if (path === '/updates/channel') {
+      const channel = request.postDataJSON()?.channel as UpdateStatus['channel']
+      updateStatus = {
+        ...updateStatus,
+        channel,
+        check_status: 'idle',
+        last_success_at: null,
+        last_failure: null,
+        available_update: null,
+        skipped: false,
+      }
+      await route.fulfill({ json: { data: updateStatus } })
+      return
+    }
     if (path === '/updates/skipped-version') {
       const version = request.postDataJSON()?.version as string | null
       updateStatus = { ...updateStatus, skipped: version != null && version === updateStatus.available_update?.version }
@@ -256,6 +284,10 @@ export async function prepareApp(page: Page): Promise<void> {
       return
     }
 
+    if (path === '/settings/outbound-proxy/system') {
+      await route.fulfill({ json: { data: { source: 'env', detected_url: null } } })
+      return
+    }
     if (path.startsWith('/settings/')) {
       const key = path.slice('/settings/'.length)
       await route.fulfill({ json: { data: request.method() === 'GET' ? (settingValues[key] ?? '') : null } })
@@ -396,6 +428,23 @@ export async function prepareApp(page: Page): Promise<void> {
       return
     }
     if (path === '/media-generation/eligible-routes') {
+      await route.fulfill({ json: { data: [] } })
+      return
+    }
+    if (path === '/web-search/config') {
+      await route.fulfill({
+        json: {
+          data: {
+            revision: 1,
+            enabled: false,
+            backend: { kind: 'external', route_id: null },
+            updated_at: '2026-08-20T14:01:40Z',
+          },
+        },
+      })
+      return
+    }
+    if (path === '/web-search/external-routes') {
       await route.fulfill({ json: { data: [] } })
       return
     }

@@ -38,8 +38,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         }
     }).await?;
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let (_gateway_directory, gateway) = gateway_for_storage(
         &server,
         &["antigravity"],
@@ -74,13 +73,14 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
             billing: None,
         })
         .await?;
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -89,8 +89,6 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;
@@ -106,15 +104,13 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
-    let (_, mut tools) = stravia_web_search::builtin_extensions(Arc::new(
-        crate::web_search::host::SearchHost(gateway.clone()),
-    ));
-    let reader = crate::mcp::read::ReadTool::new(&gateway, &mut tools)?;
-    let output = reader.execute_result(
+    let reader = crate::mcp::read::ReadTool::new(&gateway);
+    let output = reader.execute(
         json!({"path": "stravia://search", "body": {"question": "What is the grounded answer?"}}),
         ToolExecutionContext {
             request_id: "search-acceptance".into(), run_id: "search-acceptance".into(),

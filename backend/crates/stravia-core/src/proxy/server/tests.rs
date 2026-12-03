@@ -173,7 +173,7 @@ async fn protected_responses_router_with_base_url(
             },
             credential: ProviderCredentialInput::None,
             vendor_options: Default::default(),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Provider");
@@ -207,6 +207,7 @@ async fn protected_responses_router_with_base_url(
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -223,6 +224,7 @@ async fn protected_responses_router_with_base_url(
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -241,6 +243,7 @@ async fn protected_responses_router_with_base_url(
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -800,6 +803,7 @@ async fn artifact_upload_fixture() -> ArtifactUploadFixture {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -997,6 +1001,7 @@ async fn artifact_repeated_http_uploads_keep_one_identity_and_download() {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

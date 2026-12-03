@@ -7,6 +7,7 @@ import type { ConsoleConversation } from '#lib/console-chat-types.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatLogTime, formatNumber } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -19,8 +20,27 @@ import {
   createDataTableColumnHelper,
   type DataTableCellContext,
 } from '#lib/components/ui/data-table/index.js'
+
+const CONVERSATIONS_VIEW_STATE_KEY = 'stravia:conversations:view-v1'
+
+interface ConversationsViewState {
+  query: string
+}
+
+function parseConversationsViewState(value: unknown): ConversationsViewState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const query = parseString(value.query)
+  if (query === undefined) return undefined
+  return { query }
+}
+
 const chat = getConsoleChat()
-let query = $state('')
+const savedViewState = readViewState(CONVERSATIONS_VIEW_STATE_KEY, parseConversationsViewState)
+let query = $state(savedViewState?.query ?? '')
+
+$effect(() => {
+  writeViewState<ConversationsViewState>(CONVERSATIONS_VIEW_STATE_KEY, { query })
+})
 const snapshot = $derived(chat.snapshot)
 const conversations = $derived.by(() => {
   void snapshot.conversations
@@ -104,11 +124,15 @@ function lastModel(item: ConsoleConversation) {
     {#if snapshot.loading}<p role="status">{m.console_chat_loading()}</p>
     {:else if empty}
       <section class="route-section" aria-labelledby="conversations-empty-title">
-        <Empty.Root class="flex-1"
-          ><Empty.Header
-            ><Empty.Title><h2 id="conversations-empty-title">{m.console_chat_empty()}</h2></Empty.Title
-            ><Empty.Description>{m.console_chat_empty_description()}</Empty.Description></Empty.Header
-          ><Empty.Content><Button href={resolve('/')}>{m.console_chat_start_new()}</Button></Empty.Content></Empty.Root>
+        <Empty.Root class="flex-1">
+          <Empty.Header>
+            <Empty.Title>
+              <h2 id="conversations-empty-title">{m.console_chat_empty()}</h2>
+            </Empty.Title><Empty.Description>{m.console_chat_empty_description()}</Empty.Description>
+          </Empty.Header><Empty.Content>
+            <Button href={resolve('/')}>{m.console_chat_start_new()}</Button>
+          </Empty.Content>
+        </Empty.Root>
       </section>
     {:else if snapshot.conversations.length}
       <section class="conversations-workspace" aria-labelledby="conversations-list-title">
@@ -134,6 +158,7 @@ function lastModel(item: ConsoleConversation) {
               stickyHeader
               class="flex-1"
               ariaLabel={m.console_chat_all()}
+              stateKey="stravia:conversations:table-v1"
               getRowId={(item: ConsoleConversation) => item.id}
               onRowClick={({ original, event }: { original: ConsoleConversation; event: MouseEvent }) => {
                 if (!(event.target instanceof Element && event.target.closest('a,button,[role="button"]')))
@@ -146,7 +171,9 @@ function lastModel(item: ConsoleConversation) {
                 <div class="conversations-row-body">
                   <a
                     class="block font-medium break-words hover:underline"
-                    href={resolve(`?conversation=${encodeURIComponent(item.id)}`)}>{item.title}</a>
+                    href={resolve(`?conversation=${encodeURIComponent(item.id)}`)}>
+                    {item.title}
+                  </a>
                   {#if chat.readOnlyReasonFor(item.id)}
                     <p class="text-xs text-muted-foreground">{m.console_chat_read_only()}</p>
                   {/if}

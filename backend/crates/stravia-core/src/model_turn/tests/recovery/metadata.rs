@@ -109,7 +109,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
                 "mode".into(),
                 serde_json::json!("continuation"),
             )]),
-            use_proxy: false,
+            proxy_mode: "none".into(),
         })
         .await
         .expect("Provider");
@@ -139,6 +139,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(1),
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -155,6 +156,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })

@@ -361,7 +361,7 @@ fn provider_record(name: &str) -> crate::db::models::CreateProviderRecord {
         adapter_credentials: "{}".into(),
         vendor_options: "{}".into(),
         auth_mode: "apikey".into(),
-        use_proxy: false,
+        proxy_mode: "none".into(),
     }
 }
 
@@ -530,8 +530,7 @@ async fn memory_plugin_reset_and_provider_delete_revoke_live_handles() -> anyhow
 async fn sqlite_storage_never_serializes_volatile_payload() -> anyhow::Result<()> {
     use crate::storage::{DynStorage, SqliteStorage};
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     let plugins = storage.vendor_plugins();
     let volatile = store();

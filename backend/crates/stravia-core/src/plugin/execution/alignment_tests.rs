@@ -747,9 +747,11 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
         .map_err(|_| "invalid_input")?;
     if input.provider.use_proxy {
         let settings = input.outbound_proxy.as_deref().ok_or("invalid_input")?;
-        crate::outbound_proxy::OutboundProxySettings::from_setting(Some(settings))
-            .and_then(|config| config.reqwest_proxy())
+        let parsed = crate::outbound_proxy::OutboundProxySettings::from_setting(Some(settings))
             .map_err(|_| "invalid_input")?;
+        if parsed.proxies.is_empty() {
+            return Err("invalid_input");
+        }
     }
     let url = url::Url::parse(&input.provider.base_url).map_err(|_| "invalid_input")?;
     if !matches!(url.scheme(), "http" | "https")
@@ -832,12 +834,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
         object_column(&input.provider.vendor_options).map_err(|_| "invalid_input")?;
     details.stage = "gateway_init";
     let directory = tempfile::tempdir().map_err(|_| "setup_failed")?;
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .map_err(|_| "setup_failed")?;
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .map_err(|_| "setup_failed")?;
     let storage = Arc::new(crate::storage::sqlite::SqliteStorage::from_pool(pool));
@@ -894,7 +891,11 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     adapter_credentials,
                     vendor_options,
                     auth_mode: input.provider.auth_mode,
-                    use_proxy: input.provider.use_proxy,
+                    proxy_mode: if input.provider.use_proxy {
+                        "default".into()
+                    } else {
+                        "none".into()
+                    },
                 })
                 .await?;
             if let Some(oauth) = input.oauth {
@@ -945,6 +946,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         mcp_access_enabled: false,
                         transparent_injection_enabled: false,
                         transparent_injections: Default::default(),
+                        allow_all_models: None,
                         model_ids: Vec::new(),
                         spend_limit: None,
                     })
@@ -1063,7 +1065,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     .required_capability()
                     .map(|capability| channel.capabilities.contains(&capability));
             }
-            let (snapshot, use_proxy, origins) = provider_snapshot(
+            let (snapshot, proxy_mode, origins) = provider_snapshot(
                 &plugin,
                 descriptor,
                 &connection,
@@ -1085,7 +1087,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     .oauth
                     .as_ref()
                     .map(|oauth| oauth.connection_id.clone()),
-                use_proxy,
+                proxy_mode,
                 origins,
                 kind: request.operation(),
                 credential_version: ProviderCredentialVersion {

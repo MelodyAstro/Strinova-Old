@@ -67,7 +67,7 @@ CREATE TABLE api_keys (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , mcp_access_enabled INTEGER NOT NULL DEFAULT 0, transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
     CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), transparent_injections TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array'));
+    CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array'), allow_all_models INTEGER NOT NULL DEFAULT 1);
 
 CREATE TABLE artifact_download_grants (
     token_hash TEXT PRIMARY KEY,
@@ -283,7 +283,8 @@ CREATE TABLE "model_backends" (
     target_retry_budget    INTEGER NOT NULL DEFAULT 5,
     target_cooldown_ms     INTEGER NOT NULL DEFAULT 120000,
     enabled                INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
-);
+, config_mode TEXT NOT NULL DEFAULT 'shared'
+    CHECK (config_mode IN ('shared', 'custom')));
 
 CREATE TABLE model_change_items (
     record_id TEXT NOT NULL REFERENCES model_changes(id) ON DELETE CASCADE,
@@ -375,6 +376,15 @@ CREATE TABLE observation_blocks (
     channel TEXT NOT NULL CHECK(channel IN ('thinking', 'visible')),
     complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
     envelope BLOB
+);
+
+CREATE TABLE observation_delivered_markers (
+    principal TEXT NOT NULL,
+    marker_reference TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES inference_run_observations(id) ON DELETE CASCADE,
+    interaction_id TEXT NOT NULL REFERENCES interaction_observations(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (principal, marker_reference, run_id)
 );
 
 CREATE TABLE observation_event_contents (
@@ -605,7 +615,6 @@ CREATE TABLE providers (
     access_token      TEXT,
     refresh_token     TEXT,
     expires_at        TEXT,
-    use_proxy         INTEGER NOT NULL DEFAULT 0,
     last_test_success INTEGER,
     last_test_at      TEXT,
     is_enabled        INTEGER NOT NULL DEFAULT 1,
@@ -617,7 +626,7 @@ CREATE TABLE providers (
     credential_status TEXT NOT NULL DEFAULT 'ok' CHECK (credential_status IN ('ok', 'invalid')),
     credential_invalid_at TEXT,
     revision          INTEGER NOT NULL DEFAULT 0
-);
+, proxy_mode TEXT NOT NULL DEFAULT 'system' CHECK (length(trim(proxy_mode)) > 0));
 
 CREATE TABLE public_tool_executions (
     id TEXT PRIMARY KEY,
@@ -830,7 +839,7 @@ CREATE TABLE vendor_atomic_cells (vendor_id TEXT NOT NULL, provider_id TEXT NOT 
 
 CREATE TABLE vendor_atomic_checkpoint_cells (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, vendor_id TEXT NOT NULL, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE, cell_key TEXT NOT NULL, revision BIGINT NOT NULL, payload BLOB, journal_head TEXT, PRIMARY KEY (principal, checkpoint_id, vendor_id, provider_id, cell_key), FOREIGN KEY (principal, checkpoint_id) REFERENCES vendor_atomic_checkpoints(principal, checkpoint_id) ON DELETE CASCADE);
 
-CREATE TABLE vendor_atomic_checkpoints (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, boundary_head TEXT, model_turn_cursor TEXT, PRIMARY KEY (principal, checkpoint_id));
+CREATE TABLE vendor_atomic_checkpoints (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, boundary_head TEXT, model_turn_cursor TEXT, fork_count BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (principal, checkpoint_id));
 
 CREATE TABLE vendor_atomic_journal_nodes (
     node_id TEXT PRIMARY KEY,
@@ -855,7 +864,7 @@ CREATE TABLE vendor_atomic_journal_pins (
 
 CREATE TABLE vendor_atomic_leases (principal TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, expires_at_ms BIGINT NOT NULL, PRIMARY KEY(principal, admission_id, lease_id));
 
-CREATE TABLE vendor_atomic_lineages (principal TEXT NOT NULL, admission_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, history_epoch BIGINT NOT NULL DEFAULT 0, boundary_head TEXT, model_turn_cursor TEXT, PRIMARY KEY (principal, admission_id));
+CREATE TABLE vendor_atomic_lineages (principal TEXT NOT NULL, admission_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, history_epoch BIGINT NOT NULL DEFAULT 0, boundary_head TEXT, model_turn_cursor TEXT, branched BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (principal, admission_id));
 
 CREATE TABLE vendor_atomic_provider_fences (
     provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
@@ -925,13 +934,12 @@ CREATE TABLE "web_providers" (
     name              TEXT NOT NULL UNIQUE,
     kind              TEXT NOT NULL CHECK (length(trim(kind)) > 0),
     api_key           TEXT CHECK (api_key IS NULL OR length(trim(api_key)) > 0),
-    use_proxy         INTEGER NOT NULL DEFAULT 0,
     config_json       TEXT CHECK (config_json IS NULL OR (json_valid(config_json) AND json_type(config_json) = 'object')),
     last_test_success INTEGER,
     last_test_at      TEXT,
     created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
+, proxy_mode TEXT NOT NULL DEFAULT 'system' CHECK (length(trim(proxy_mode)) > 0));
 
 CREATE INDEX credential_mapping_reuses_interaction_idx
     ON credential_mapping_reuses(interaction_id);
@@ -1051,6 +1059,15 @@ CREATE INDEX observation_blocks_channel_idx
     ON observation_blocks(interaction_id, channel, sequence DESC);
 
 CREATE INDEX observation_blocks_run_idx ON observation_blocks(run_id);
+
+CREATE INDEX observation_delivered_markers_expiry_idx
+    ON observation_delivered_markers(expires_at);
+
+CREATE INDEX observation_delivered_markers_interaction_idx
+    ON observation_delivered_markers(interaction_id);
+
+CREATE INDEX observation_delivered_markers_run_idx
+    ON observation_delivered_markers(run_id);
 
 CREATE INDEX observation_event_contents_content_idx ON observation_event_contents(content_id);
 
@@ -1758,12 +1775,14 @@ CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER api_keys_boolean_update BEFORE UPDATE ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER history_search_segments_delete AFTER DELETE ON history_search_segments BEGIN
@@ -1800,6 +1819,7 @@ WHEN NEW.priority IS NULL OR typeof(NEW.priority) <> 'integer' OR NEW.priority <
     OR typeof(NEW.first_token_timeout_ms) <> 'integer' OR NEW.first_token_timeout_ms < 0
     OR typeof(NEW.target_cooldown_ms) <> 'integer' OR NEW.target_cooldown_ms < 0
     OR typeof(NEW.enabled) <> 'integer' OR NEW.enabled NOT IN (0, 1)
+    OR typeof(NEW.config_mode) <> 'text' OR NEW.config_mode NOT IN ('shared', 'custom')
     OR CASE WHEN json_valid(NEW.thinking_level_map) THEN json_type(NEW.thinking_level_map) <> 'array' ELSE 1 END
 BEGIN SELECT RAISE(ABORT, 'invalid Target configuration'); END;
 
@@ -1809,6 +1829,7 @@ WHEN NEW.priority IS NULL OR typeof(NEW.priority) <> 'integer' OR NEW.priority <
     OR typeof(NEW.first_token_timeout_ms) <> 'integer' OR NEW.first_token_timeout_ms < 0
     OR typeof(NEW.target_cooldown_ms) <> 'integer' OR NEW.target_cooldown_ms < 0
     OR typeof(NEW.enabled) <> 'integer' OR NEW.enabled NOT IN (0, 1)
+    OR typeof(NEW.config_mode) <> 'text' OR NEW.config_mode NOT IN ('shared', 'custom')
     OR CASE WHEN json_valid(NEW.thinking_level_map) THEN json_type(NEW.thinking_level_map) <> 'array' ELSE 1 END
 BEGIN SELECT RAISE(ABORT, 'invalid Target configuration'); END;
 
@@ -1857,14 +1878,14 @@ BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 CREATE TRIGGER providers_contract_insert BEFORE INSERT ON providers
 WHEN CASE WHEN json_valid(NEW.adapter_credentials) THEN json_type(NEW.adapter_credentials) <> 'object' ELSE 1 END
     OR CASE WHEN json_valid(NEW.vendor_options) THEN json_type(NEW.vendor_options) <> 'object' ELSE 1 END
-    OR typeof(NEW.use_proxy) <> 'integer' OR NEW.use_proxy NOT IN (0, 1)
+    OR typeof(NEW.proxy_mode) <> 'text' OR length(trim(NEW.proxy_mode)) = 0
     OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
 BEGIN SELECT RAISE(ABORT, 'invalid Provider configuration'); END;
 
 CREATE TRIGGER providers_contract_update BEFORE UPDATE ON providers
 WHEN CASE WHEN json_valid(NEW.adapter_credentials) THEN json_type(NEW.adapter_credentials) <> 'object' ELSE 1 END
     OR CASE WHEN json_valid(NEW.vendor_options) THEN json_type(NEW.vendor_options) <> 'object' ELSE 1 END
-    OR typeof(NEW.use_proxy) <> 'integer' OR NEW.use_proxy NOT IN (0, 1)
+    OR typeof(NEW.proxy_mode) <> 'text' OR length(trim(NEW.proxy_mode)) = 0
     OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
 BEGIN SELECT RAISE(ABORT, 'invalid Provider configuration'); END;
 
@@ -3482,13 +3503,13 @@ BEGIN
 END;
 
 CREATE TRIGGER web_providers_boolean_insert BEFORE INSERT ON web_providers
-WHEN (typeof(NEW.use_proxy) <> 'integer' OR NEW.use_proxy NOT IN (0, 1))
+WHEN (typeof(NEW.proxy_mode) <> 'text' OR length(trim(NEW.proxy_mode)) = 0)
   OR (NEW.last_test_success IS NOT NULL AND (typeof(NEW.last_test_success) <> 'integer' OR NEW.last_test_success NOT IN (0, 1)))
   OR (NEW.config_json IS NOT NULL AND CASE WHEN json_valid(NEW.config_json) THEN json_type(NEW.config_json) <> 'object' ELSE 1 END)
 BEGIN SELECT RAISE(ABORT, 'invalid boolean or provider configuration'); END;
 
 CREATE TRIGGER web_providers_boolean_update BEFORE UPDATE ON web_providers
-WHEN (typeof(NEW.use_proxy) <> 'integer' OR NEW.use_proxy NOT IN (0, 1))
+WHEN (typeof(NEW.proxy_mode) <> 'text' OR length(trim(NEW.proxy_mode)) = 0)
   OR (NEW.last_test_success IS NOT NULL AND (typeof(NEW.last_test_success) <> 'integer' OR NEW.last_test_success NOT IN (0, 1)))
   OR (NEW.config_json IS NOT NULL AND CASE WHEN json_valid(NEW.config_json) THEN json_type(NEW.config_json) <> 'object' ELSE 1 END)
 BEGIN SELECT RAISE(ABORT, 'invalid boolean or provider configuration'); END;
