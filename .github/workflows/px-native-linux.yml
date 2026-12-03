@@ -193,6 +193,22 @@ jobs:
           cargo test --locked --profile dev -p stravia-vendor-codex --test websocket_contract -- --include-ignored --test-threads=1
           STRAVIA_CODEX_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_codex.wasm" STRAVIA_ANTIGRAVITY_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm" STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --profile dev -p stravia-vendor-claudecode --test contract -- --include-ignored --test-threads=1
 
+      - name: Set up cached Python test dependencies
+        if: inputs.tools_only != true
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Verify proxy, admin, SQLite and PostgreSQL E2E over HTTP
+        if: inputs.tools_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile e2e -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
+          cargo build --locked --profile e2e -p stravia-devtools
+          task build:test:development
+          STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0
+
       # Unit tests require debug assertions (e.g. disabled production update checks).
       # HTTP/Chromium E2E and the final package retain release semantics.
       - name: Verify supported Rust workspace tests
@@ -261,22 +277,6 @@ jobs:
       - name: Verify authenticated account controls
         if: inputs.tools_only != true
         run: cargo test --locked --profile dev -p stravia-server --no-default-features --lib account_controls -- --test-threads=1
-
-      - name: Set up cached Python test dependencies
-        if: inputs.tools_only != true
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-
-      - name: Verify proxy, admin, SQLite and PostgreSQL E2E over HTTP
-        if: inputs.tools_only != true
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --profile e2e -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
-          cargo build --locked --profile e2e -p stravia-devtools
-          task build:test:development
-          STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0
 
       - name: Verify Chromium WebUI E2E
         if: inputs.tools_only != true
