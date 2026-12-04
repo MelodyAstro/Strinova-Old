@@ -312,8 +312,10 @@ jobs:
           key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-playwright-
 
-      - name: Install WebUI dependencies
-        run: bun --bun run bun ci
+      - name: Install WebUI dependencies and compile i18n messages
+        run: |
+          bun --bun run bun ci
+          bun run --filter stravia-webui i18n:compile
 
       - name: Verify Chromium WebUI E2E
         run: |
