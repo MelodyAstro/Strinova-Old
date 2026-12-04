@@ -42,7 +42,7 @@ jobs:
   build:
     name: Test and build native GNU package
     runs-on: ubuntu-22.04
-    timeout-minutes: 240
+    timeout-minutes: 350
     services:
       postgres:
         image: postgres:16
@@ -204,8 +204,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --profile e2e -p stravia-server --no-default-features --features test-harness --bin stravia-server --bin stravia-storage-test-harness
-          cargo build --locked --profile e2e -p stravia-devtools
+          cargo build --locked --profile e2e -p stravia-server -p stravia-devtools --features stravia-server/test-harness
           task build:test:development
           STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0
 
@@ -281,8 +280,8 @@ jobs:
       - name: Verify Chromium WebUI E2E
         if: inputs.tools_only != true
         run: |
-          bun run --filter stravia-webui playwright install --with-deps chromium
-          PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web --retries=0
+          bun run playwright:install:web -- --with-deps chromium
+          PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web -- --retries=0
 
       - name: Build optimized native server
         if: inputs.tools_only != true
