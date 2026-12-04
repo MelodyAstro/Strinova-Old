@@ -212,6 +212,8 @@ jobs:
           STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0 > "$RUNNER_TEMP/http-e2e.log" 2>&1
           test_status=$?
           set -e
+          # Earlier build tools can leave the shared runner pipe nonblocking.
+          python3 -c 'import os; os.set_blocking(1, True); os.set_blocking(2, True)'
           cat "$RUNNER_TEMP/http-e2e.log"
           exit "$test_status"
 
