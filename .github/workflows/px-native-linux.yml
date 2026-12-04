@@ -59,11 +59,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Temporary failure probe for SSH debug verification
-        run: |
-          echo "Intentional temporary failure to verify on-failure tmate SSH debug session"
-          exit 1
-
       - name: Checkout private Strinova host patch
         uses: actions/checkout@v6
         with:
