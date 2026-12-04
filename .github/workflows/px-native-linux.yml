@@ -244,13 +244,13 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-      - name: Open restricted SSH debug session on failure (tmate)
+      - name: Open restricted SSH debug session on failure (upterm)
         if: ${{ failure() && github.repository == 'MelodyAstro/Strinova-Old' }}
         timeout-minutes: 30
-        uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3
+        uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2.8.1
         with:
           limit-access-to-actor: true
-          connect-timeout-seconds: 600
+          wait-timeout-minutes: 5
 
   test-chromium-e2e:
     name: Verify Chromium WebUI E2E
@@ -336,13 +336,13 @@ jobs:
           bun run playwright:install:web -- --with-deps chromium
           PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web -- --retries=0
 
-      - name: Open restricted SSH debug session on failure (tmate)
+      - name: Open restricted SSH debug session on failure (upterm)
         if: ${{ failure() && github.repository == 'MelodyAstro/Strinova-Old' }}
         timeout-minutes: 30
-        uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3
+        uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2.8.1
         with:
           limit-access-to-actor: true
-          connect-timeout-seconds: 600
+          wait-timeout-minutes: 5
 
   test-http-e2e:
     name: Verify HTTP E2E (proxy, admin, SQLite, PostgreSQL)
@@ -507,13 +507,13 @@ jobs:
           cat "$RUNNER_TEMP/http-e2e.log"
           exit "$test_status"
 
-      - name: Open restricted SSH debug session on failure (tmate)
+      - name: Open restricted SSH debug session on failure (upterm)
         if: ${{ failure() && github.repository == 'MelodyAstro/Strinova-Old' }}
         timeout-minutes: 30
-        uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3
+        uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2.8.1
         with:
           limit-access-to-actor: true
-          connect-timeout-seconds: 600
+          wait-timeout-minutes: 5
 
   test-rust:
     name: Verify Rust workspace, contracts, and regressions
@@ -700,13 +700,13 @@ jobs:
       - name: Verify authenticated account controls
         run: cargo test --locked --profile dev -p stravia-server --no-default-features --lib account_controls -- --test-threads=1
 
-      - name: Open restricted SSH debug session on failure (tmate)
+      - name: Open restricted SSH debug session on failure (upterm)
         if: ${{ failure() && github.repository == 'MelodyAstro/Strinova-Old' }}
         timeout-minutes: 30
-        uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3
+        uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2.8.1
         with:
           limit-access-to-actor: true
-          connect-timeout-seconds: 600
+          wait-timeout-minutes: 5
 
   package-release:
     name: Package and upload verified native release
@@ -816,10 +816,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Open restricted SSH debug session on failure (tmate)
+      - name: Open restricted SSH debug session on failure (upterm)
         if: ${{ failure() && github.repository == 'MelodyAstro/Strinova-Old' }}
         timeout-minutes: 30
-        uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3
+        uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2.8.1
         with:
           limit-access-to-actor: true
-          connect-timeout-seconds: 600
+          wait-timeout-minutes: 5
