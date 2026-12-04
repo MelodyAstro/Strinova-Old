@@ -206,7 +206,14 @@ jobs:
           set -euo pipefail
           cargo build --locked --profile e2e -p stravia-server -p stravia-devtools --features stravia-server/test-harness
           task build:test:development
-          STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0
+          # pytest's final flush must not inherit a nonblocking runner pipe.
+          # Keep its exit status even when tests fail, then publish the full log.
+          set +e
+          STRAVIA_BINARY="$PWD/target/e2e/stravia-server" STRAVIA_STORAGE_HARNESS_BINARY="$PWD/target/e2e/stravia-storage-test-harness" STRAVIA_TOOLS_BINARY="$PWD/target/e2e/stravia-tools" CARGO_TARGET_DIR="$PWD/target/test-development" uv run --locked --group test python -m pytest tests/e2e -q --durations=0 > "$RUNNER_TEMP/http-e2e.log" 2>&1
+          test_status=$?
+          set -e
+          cat "$RUNNER_TEMP/http-e2e.log"
+          exit "$test_status"
 
       # Unit tests require debug assertions (e.g. disabled production update checks).
       # HTTP/Chromium E2E and the final package retain release semantics.
