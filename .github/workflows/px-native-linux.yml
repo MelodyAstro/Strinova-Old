@@ -31,48 +31,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
-  CARGO_BUILD_JOBS: '2'
+  CARGO_BUILD_JOBS: '4'
   CARGO_TERM_COLOR: always
   RUST_VERSION: '1.99.1'
   BUN_VERSION: '1.4.2'
+  TASK_VERSION: '3.52.0'
   CARGO_HTTP_MULTIPLEXING: false
   STRAVIA_PLATFORM_PLUGIN_FIXTURE: ${{ github.workspace }}/target/wasm32-wasip2/release/stravia_platform_plugin_example.wasm
 
 jobs:
-  build:
-    name: Test and build native GNU package
+  build-native:
+    name: Build native binaries, WebUI, and Wasm components
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: strinova_test
-          POSTGRES_PASSWORD: isolated_ci_fixture
-          POSTGRES_DB: strinova_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U strinova_test"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-      redis:
-        image: redis:8-alpine
-        ports: ['6379:6379']
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-    env:
-      DB_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
-      DATABASE_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
-      STRAVIA_TEST_POSTGRES_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
-      STRAVIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    timeout-minutes: 150
     steps:
       - name: Reserve space for workspace cache archives
         shell: bash
         run: |
           set -euo pipefail
           df -h .
-          # This disposable Linux runner builds Rust/Wasm and WebUI only.
-          # Leave enough space for both target outputs and the cache archive.
           sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet
           df -h .
 
@@ -124,33 +101,40 @@ jobs:
           components: rustfmt
           cache: false
 
-      - name: Restore shared Rust dependencies
+      - name: Restore shared Rust build cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          shared-key: px-native-linux-gnu-v1
+          key: px-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch') }}
           cache-targets: 'true'
           cache-all-crates: 'true'
           # Public-fork caches must not contain private workspace binaries.
           cache-workspace-crates: 'false'
           cache-on-failure: 'true'
           cache-bin: 'true'
-          save-if: ${{ github.ref == 'refs/heads/sync/v0.7.10' }}
+          save-if: ${{ github.ref == 'refs/heads/sync/v0.7.10' || github.ref == 'refs/heads/main' }}
 
-      - name: Restore pinned compiled patch manager
-        uses: actions/cache/restore@v5
+      - name: Cache pinned compiled patch manager
+        uses: actions/cache@v5
         with:
           path: ~/.cargo/bin/cargo-patch-crate
-          key: patch-crate-0.1.13-${{ runner.os }}-${{ runner.arch }}-rust-1.99.1
+          key: patch-crate-0.1.13-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}
 
       - name: Set up pinned Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
+      - name: Cache Bun dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+
       - name: Set up Task
         uses: go-task/setup-task@v2
         with:
-          version: '3.52.0'
+          version: ${{ env.TASK_VERSION }}
 
       - name: Prepare patched upstream dependencies
         run: task prepare:crates
@@ -173,6 +157,10 @@ jobs:
       - name: Record compiled binary checksums
         run: python3 px/ops/ci-tools-cache.py record
 
+      - name: Verify compiled-tool cache checkpoint (tools-only)
+        if: inputs.tools_only == true
+        run: python3 px/ops/ci-tools-cache.py verify
+
       - name: Build installable platform plugin example
         if: inputs.tools_only != true
         run: |
@@ -184,28 +172,307 @@ jobs:
         if: inputs.tools_only != true
         run: task build:vendor-fixtures
 
-      - name: Verify managed vendor HTTP, WebSocket and OAuth contracts
+      - name: Build E2E server and tooling binaries
         if: inputs.tools_only != true
+        run: cargo build --locked --profile e2e -p stravia-server -p stravia-devtools --features stravia-server/test-harness
+
+      - name: Build optimized native server
+        if: inputs.tools_only != true
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          cargo build --locked --release -p stravia-server --bin stravia-server
+          target/release/stravia-server --version
+
+      - name: Encrypt shared build artifacts for downstream jobs
+        if: inputs.tools_only != true
+        shell: bash
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/build-artifacts"
+          tar_paths=(
+            frontend/stravia-webui/dist
+            target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
+            target/wasm32-wasip2/release/stravia_vendor_codex.wasm
+            target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm
+            target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm
+            target/wasm32-wasip2/release/stravia_platform_plugin_example.wasm
+            target/wasm32-wasip2/release/strinova_model_mapping.wasm
+            target/debug/stravia-build-vendors
+            target/px-tools-cache.json
+            target/e2e/stravia-server
+            target/e2e/stravia-storage-test-harness
+            target/e2e/stravia-tools
+          )
+          if [ -d .task ]; then
+            tar_paths+=(.task)
+          fi
+          tar -cf - "${tar_paths[@]}" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+            -pass env:ARTIFACT_PASSPHRASE -out "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc"
+          tar -cf - target/release/stravia-server | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+            -pass env:ARTIFACT_PASSPHRASE -out "$RUNNER_TEMP/build-artifacts/release-server.tar.enc"
+          ls -lh "$RUNNER_TEMP/build-artifacts"
+
+      - name: Upload encrypted shared E2E and component bundle
+        if: inputs.tools_only != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: px-build-shared-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts/shared-e2e.tar.enc
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted release server binary
+        if: inputs.tools_only != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: px-build-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts/release-server.tar.enc
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+
+  test-chromium-e2e:
+    name: Verify Chromium WebUI E2E
+    needs: [build-native]
+    if: inputs.tools_only != true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout private Strinova host patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-patch
+          persist-credentials: false
+
+      - name: Apply private Strinova host patch
+        run: python3 .strinova-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE"
+
+      - name: Checkout private vendor patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-vendor-patch
+          persist-credentials: false
+
+      - name: Apply private vendor patch
+        run: python3 .strinova-vendor-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE" --vendor
+
+      - name: Download shared build bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: px-build-shared-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts
+
+      - name: Decrypt shared build bundle
+        shell: bash
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_PASSPHRASE -in "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc" \
+            | tar -xm -f -
+          rm -f "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc"
+
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+
+      - name: Cache Playwright Chromium browsers
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-playwright-
+
+      - name: Install WebUI dependencies
+        run: bun --bun run bun ci
+
+      - name: Verify Chromium WebUI E2E
+        run: |
+          python3 -c 'import os; os.set_blocking(1, True); os.set_blocking(2, True)'
+          bun run playwright:install:web -- --with-deps chromium
+          PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web -- --retries=0
+
+  test-http-e2e:
+    name: Verify HTTP E2E (proxy, admin, SQLite, PostgreSQL)
+    needs: [build-native]
+    if: inputs.tools_only != true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: strinova_test
+          POSTGRES_PASSWORD: isolated_ci_fixture
+          POSTGRES_DB: strinova_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U strinova_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:8-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DB_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      DATABASE_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      STRAVIA_TEST_POSTGRES_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      STRAVIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - name: Reserve space for workspace cache archives
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --profile dev -p stravia-vendor-antigravity --test contract -- --include-ignored --test-threads=1
-          cargo test --locked --profile dev -p stravia-vendor-codex --test websocket_contract -- --include-ignored --test-threads=1
-          STRAVIA_CODEX_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_codex.wasm" STRAVIA_ANTIGRAVITY_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm" STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --profile dev -p stravia-vendor-claudecode --test contract -- --include-ignored --test-threads=1
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet
+          df -h .
+
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout private Strinova host patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-patch
+          persist-credentials: false
+
+      - name: Apply private Strinova host patch
+        run: python3 .strinova-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE"
+
+      - name: Checkout private vendor patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-vendor-patch
+          persist-credentials: false
+
+      - name: Apply private vendor patch
+        run: python3 .strinova-vendor-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE" --vendor
+
+      - name: Install native build dependencies
+        run: bash px/ops/ci-native-deps.sh
+
+      - name: Set up pinned Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          target: wasm32-wasip2
+          cache: false
+
+      - name: Restore Rust cache for dev-server E2E target
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: px-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          workspaces: '. -> target/test-development'
+          cache-all-crates: 'true'
+          cache-workspace-crates: 'false'
+          cache-on-failure: 'true'
+          save-if: ${{ github.ref == 'refs/heads/sync/v0.7.10' || github.ref == 'refs/heads/main' }}
+
+      - name: Cache pinned compiled patch manager
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/cargo-patch-crate
+          key: patch-crate-0.1.13-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}
+
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+
+      - name: Set up Task
+        uses: go-task/setup-task@v2
+        with:
+          version: ${{ env.TASK_VERSION }}
+
+      - name: Download shared build bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: px-build-shared-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts
+
+      - name: Decrypt shared build bundle
+        shell: bash
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_PASSPHRASE -in "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc" \
+            | tar -xm -f -
+          rm -f "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc"
+
+      - name: Prepare patched upstream dependencies
+        run: task prepare:crates
+
+      - name: Install WebUI dependencies and isolated dev:server binary
+        run: |
+          bun --bun run bun ci
+          task build:test:development
+
+      - name: Cache Python pip dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          restore-keys: ${{ runner.os }}-pip-
 
       - name: Set up cached Python test dependencies
-        if: inputs.tools_only != true
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          cache-dependency-glob: 'uv.lock'
+          cache-suffix: px-http-e2e
 
       - name: Verify proxy, admin, SQLite and PostgreSQL E2E over HTTP
-        if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --profile e2e -p stravia-server -p stravia-devtools --features stravia-server/test-harness
-          task build:test:development
           # pytest's final flush must not inherit a nonblocking runner pipe.
           # Keep its exit status even when tests fail, then publish the full log.
           set +e
@@ -217,10 +484,133 @@ jobs:
           cat "$RUNNER_TEMP/http-e2e.log"
           exit "$test_status"
 
+  test-rust:
+    name: Verify Rust workspace, contracts, and regressions
+    needs: [build-native]
+    if: inputs.tools_only != true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: strinova_test
+          POSTGRES_PASSWORD: isolated_ci_fixture
+          POSTGRES_DB: strinova_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U strinova_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:8-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DB_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      DATABASE_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      STRAVIA_TEST_POSTGRES_URL: postgresql://strinova_test:isolated_ci_fixture@127.0.0.1:5432/strinova_test
+      STRAVIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - name: Reserve space for workspace cache archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet
+          df -h .
+
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout private Strinova host patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-patch
+          persist-credentials: false
+
+      - name: Apply private Strinova host patch
+        run: python3 .strinova-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE"
+
+      - name: Checkout private vendor patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-vendor-patch
+          persist-credentials: false
+
+      - name: Apply private vendor patch
+        run: python3 .strinova-vendor-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE" --vendor
+
+      - name: Install native build dependencies
+        run: bash px/ops/ci-native-deps.sh
+
+      - name: Set up pinned Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          cache: false
+
+      - name: Restore shared Rust test cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: px-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          cache-targets: 'true'
+          cache-all-crates: 'true'
+          cache-workspace-crates: 'false'
+          cache-on-failure: 'true'
+          save-if: ${{ github.ref == 'refs/heads/sync/v0.7.10' || github.ref == 'refs/heads/main' }}
+
+      - name: Cache pinned compiled patch manager
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/cargo-patch-crate
+          key: patch-crate-0.1.13-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}
+
+      - name: Set up Task
+        uses: go-task/setup-task@v2
+        with:
+          version: ${{ env.TASK_VERSION }}
+
+      - name: Download shared build bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: px-build-shared-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts
+
+      - name: Decrypt shared build bundle
+        shell: bash
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_PASSPHRASE -in "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc" \
+            | tar -xm -f -
+          rm -f "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc"
+
+      - name: Prepare patched upstream dependencies
+        run: task prepare:crates
+
+      - name: Verify managed vendor HTTP, WebSocket and OAuth contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --profile dev -p stravia-vendor-antigravity --test contract -- --include-ignored --test-threads=1
+          cargo test --locked --profile dev -p stravia-vendor-codex --test websocket_contract -- --include-ignored --test-threads=1
+          STRAVIA_CODEX_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_codex.wasm" STRAVIA_ANTIGRAVITY_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_antigravity.wasm" STRAVIA_CLAUDECODE_WASM="$PWD/target/wasm32-wasip2/release/stravia_vendor_claudecode.wasm" cargo test --locked --profile dev -p stravia-vendor-claudecode --test contract -- --include-ignored --test-threads=1
+
       # Unit tests require debug assertions (e.g. disabled production update checks).
       # HTTP/Chromium E2E and the final package retain release semantics.
       - name: Verify supported Rust workspace tests
-        if: inputs.tools_only != true
         run: >-
           cargo test --locked --profile dev
           --workspace --exclude stravia-desktop
@@ -232,7 +622,6 @@ jobs:
           --exclude stravia-vendor-state-contract-fixture
 
       - name: Verify isolated PostgreSQL and Redis integration tests
-        if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
@@ -240,15 +629,12 @@ jobs:
           cargo test --locked --profile dev -p stravia-core redis_ -- --ignored --test-threads=1
 
       - name: Verify platform plugin SDK and sandbox
-        if: inputs.tools_only != true
         run: cargo test --locked --profile dev -p stravia-platform-plugin-sdk -p stravia-platform-plugin-runtime --lib
 
       - name: Verify protocol regressions
-        if: inputs.tools_only != true
         run: cargo test --locked --profile dev -p stravia-protocol-codec --lib
 
       - name: Verify outbound identity and TLS regressions
-        if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
@@ -261,7 +647,6 @@ jobs:
           cargo test --locked --profile dev -p stravia-core --lib plugin::network::shape -- --test-threads=1
 
       - name: Verify Core plugin lifecycle and compatibility regressions
-        if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
@@ -279,30 +664,84 @@ jobs:
           cargo test --locked --profile dev -p stravia-core --lib proxy::dispatcher::inference_run::engine::completion::tests::canonical_gateway_ids_keep_provider_identity_for_encrypted_reasoning -- --test-threads=1
 
       - name: Verify authenticated platform plugin management
-        if: inputs.tools_only != true
         run: cargo test --locked --profile dev -p stravia-server --no-default-features --lib platform_plugins -- --test-threads=1
 
       - name: Verify authenticated account controls
-        if: inputs.tools_only != true
         run: cargo test --locked --profile dev -p stravia-server --no-default-features --lib account_controls -- --test-threads=1
 
-      - name: Verify Chromium WebUI E2E
-        if: inputs.tools_only != true
-        run: |
-          python3 -c 'import os; os.set_blocking(1, True); os.set_blocking(2, True)'
-          bun run playwright:install:web -- --with-deps chromium
-          PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web -- --retries=0
+  package-release:
+    name: Package and upload verified native release
+    needs: [build-native, test-http-e2e, test-chromium-e2e, test-rust]
+    if: inputs.tools_only != true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Build optimized native server
-        if: inputs.tools_only != true
-        run: cargo build --locked --release -p stravia-server --bin stravia-server
+      - name: Checkout private Strinova host patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-patch
+          persist-credentials: false
+
+      - name: Apply private Strinova host patch
+        run: python3 .strinova-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE"
+
+      - name: Checkout private vendor patch
+        uses: actions/checkout@v6
+        with:
+          repository: MelodyAstro/Strinova
+          ref: sync/v0.7.10
+          token: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}
+          path: .strinova-vendor-patch
+          persist-credentials: false
+
+      - name: Apply private vendor patch
+        run: python3 .strinova-vendor-patch/scripts/apply-patch.py --source "$GITHUB_WORKSPACE" --vendor
+
+      - name: Set up pinned Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          cache: false
+
+      - name: Download shared build bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: px-build-shared-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts
+
+      - name: Download release server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: px-build-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifacts
+
+      - name: Decrypt prebuilt binaries and components
+        shell: bash
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.STRINOVA_PRIVATE_TOKEN }}:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_PASSPHRASE -in "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc" \
+            | tar -xm -f -
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_PASSPHRASE -in "$RUNNER_TEMP/build-artifacts/release-server.tar.enc" \
+            | tar -xm -f -
+          rm -f "$RUNNER_TEMP/build-artifacts/shared-e2e.tar.enc" "$RUNNER_TEMP/build-artifacts/release-server.tar.enc"
 
       - name: Verify packaged executable
-        if: inputs.tools_only != true
         run: target/release/stravia-server --version
 
       - name: Package source-bound host and components
-        if: inputs.tools_only != true
         shell: bash
         run: |
           export STRINOVA_HOST_PATCH_REV="$(git -C .strinova-patch rev-parse HEAD 2>/dev/null || true)"
@@ -314,7 +753,6 @@ jobs:
         run: python3 px/ops/ci-tools-cache.py verify
 
       - name: Prepare public release assets and encrypt the deployment bundle
-        if: inputs.tools_only != true
         shell: bash
         run: |
           set -euo pipefail
@@ -323,7 +761,6 @@ jobs:
             --recipient-file .github/strinova-artifact-recipient.asc --output dist/native.tar.gpg
 
       - name: Upload encrypted native package
-        if: inputs.tools_only != true
         uses: actions/upload-artifact@v4
         with:
           name: strinova-linux-x86_64-gnu-${{ github.sha }}
@@ -333,7 +770,6 @@ jobs:
           retention-days: 14
 
       - name: Upload verified public release assets
-        if: inputs.tools_only != true
         uses: actions/upload-artifact@v4
         with:
           name: strinova-public-${{ github.sha }}
