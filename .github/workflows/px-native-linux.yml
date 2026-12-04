@@ -289,6 +289,7 @@ jobs:
       - name: Verify Chromium WebUI E2E
         if: inputs.tools_only != true
         run: |
+          python3 -c 'import os; os.set_blocking(1, True); os.set_blocking(2, True)'
           bun run playwright:install:web -- --with-deps chromium
           PLAYWRIGHT_USE_PREBUILT=1 STRAVIA_BINARY="$PWD/target/e2e/stravia-server" bun run test:e2e:web -- --retries=0
 
